@@ -1,5 +1,6 @@
 
 from fastapi import FastAPI
+from database import test_database_connection
 
 app = FastAPI(
     title="LifeQuest API",
@@ -19,3 +20,9 @@ def home():
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+@app.get("/health/database", include_in_schema=False)
+def database_health_check():
+    return {
+        "database": "connected" if test_database_connection() else "unavailable"
+    }
