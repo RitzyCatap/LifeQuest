@@ -52,6 +52,7 @@ ALTER TABLE public.account_lockouts OWNER TO postgres;
 CREATE TABLE public.activity_logs (
     log_id bigint NOT NULL,
     user_id character varying(9),
+    username_typed TEXT,
     event_type character varying(100) NOT NULL,
     event_description text NOT NULL,
     event_status character varying(20) NOT NULL,
@@ -87,7 +88,7 @@ ALTER TABLE public.activity_logs ALTER COLUMN log_id ADD GENERATED ALWAYS AS IDE
 CREATE TABLE public.email_otps (
     otp_id bigint NOT NULL,
     user_id character varying(9),
-    email character varying(255) NOT NULL,
+    email character varying(100) NOT NULL,
     purpose character varying(30) NOT NULL,
     otp_hash text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
@@ -98,7 +99,7 @@ CREATE TABLE public.email_otps (
     used_at timestamp with time zone,
     CONSTRAINT email_otps_attempt_count_check CHECK (((attempt_count >= 0) AND (attempt_count <= 3))),
     CONSTRAINT email_otps_check CHECK ((expires_at > created_at)),
-    CONSTRAINT email_otps_purpose_check CHECK (((purpose)::text = ANY ((ARRAY['registration'::character varying, 'password_reset'::character varying])::text[]))),
+    CONSTRAINT email_otps_purpose_check CHECK (((purpose)::text = ANY ((ARRAY['registration'::character varying, 'password_reset'::character varying, 'login'::character varying])::text[]))),
     CONSTRAINT email_otps_resend_count_check CHECK (((resend_count >= 0) AND (resend_count <= 3)))
 );
 
@@ -316,7 +317,7 @@ CREATE TABLE public.users (
     first_name character varying(50) NOT NULL,
     middle_name character varying(50),
     last_name character varying(50) NOT NULL,
-    name_extension character varying(20),
+    name_extension character varying(50),
     birth_date date NOT NULL,
     street character varying(150) NOT NULL,
     barangay character varying(100) NOT NULL,
@@ -324,7 +325,7 @@ CREATE TABLE public.users (
     province character varying(100) NOT NULL,
     country character varying(100) NOT NULL,
     zip_code character varying(4) NOT NULL,
-    email character varying(255) NOT NULL,
+    email character varying(100) NOT NULL,
     username character varying(20) NOT NULL,
     password_hash text NOT NULL,
     primary_goal_category character varying(20) NOT NULL,
