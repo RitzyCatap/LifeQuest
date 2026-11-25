@@ -1,4 +1,3 @@
-
 from fastapi import FastAPI
 from database import test_database_connection
 
@@ -26,3 +25,10 @@ def database_health_check():
     return {
         "database": "connected" if test_database_connection() else "unavailable"
     }
+
+
+from database import get_security_questions
+
+@app.get("/security-questions")
+def security_questions():
+    return get_security_questions()

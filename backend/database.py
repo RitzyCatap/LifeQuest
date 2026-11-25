@@ -1,4 +1,3 @@
-
 import os
 from pathlib import Path
 
@@ -25,3 +24,17 @@ def test_database_connection():
     with engine.connect() as connection:
         result = connection.execute(text("SELECT 1"))
         return result.scalar_one() == 1
+
+
+
+def get_security_questions():
+    with engine.connect() as connection:
+        result = connection.execute(
+            text("""
+                SELECT question_id, question_text
+                FROM public.security_questions
+                ORDER BY question_id
+            """)
+        )
+
+        return [dict(row) for row in result.mappings()]
