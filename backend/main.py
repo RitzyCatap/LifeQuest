@@ -1,11 +1,55 @@
-from fastapi import FastAPI
-from database import test_database_connection
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+from database import (
+    test_database_connection,
+    get_security_questions,
+    check_registration_duplicates,
+    insert_registered_user,
+)
+
+from schemas import RegistrationSchema
+from captcha import verify_captcha
 
 app = FastAPI(
     title="LifeQuest API",
     description="Secure backend for LifeQuest",
     version="0.1.0"
 )
+
+# Secure request validation error handler
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError,
+):
+    errors = []
+
+    for error in exc.errors():
+        message = error.get("msg", "Invalid input.")
+
+        if message.startswith("Value error, "):
+            message = message.removeprefix("Value error, ")
+
+        errors.append({
+            "field": ".".join(
+                str(location)
+                for location in error.get("loc", ())
+                if location != "body"
+            ) or "body",
+            "message": message,
+        })
+
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={
+            "message": "Validation failed.",
+            "errors": errors,
+        },
+    )
 
 
 @app.get("/")
@@ -27,8 +71,98 @@ def database_health_check():
     }
 
 
-from database import get_security_questions
-
 @app.get("/security-questions")
 def security_questions():
     return get_security_questions()
+
+
+# ==========================================
+# REGISTRATION ENDPOINT
+# ==========================================
+
+@app.post(
+    "/register",
+    status_code=status.HTTP_201_CREATED,
+)
+async def register(
+    registration: RegistrationSchema,
+    request: Request,
+):
+    # Verify CAPTCHA before database operations
+    captcha_valid = await verify_captcha(
+        registration.captcha_token
+    )
+
+    if not captcha_valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="CAPTCHA verification failed. Please try again.",
+        )
+
+    # Collect request information for activity logging
+    ip_address = (
+        request.client.host
+        if request.client
+        else None
+    )
+
+    user_agent = request.headers.get("user-agent")
+
+    try:
+        # Check existing accounts
+        duplicates = await run_in_threadpool(
+            check_registration_duplicates,
+            registration.id_number,
+            registration.email,
+            registration.username,
+        )
+
+        if duplicates["id_exists"]:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="ID number is already registered.",
+            )
+
+        if duplicates["email_exists"]:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Email address is already registered.",
+            )
+
+        if duplicates["username_exists"]:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Username is already taken.",
+            )
+
+        # Execute secure registration transaction
+        await run_in_threadpool(
+            insert_registered_user,
+            registration,
+            ip_address,
+            user_agent,
+        )
+
+    except IntegrityError as exc:
+        # Handle concurrent duplicate registrations
+        if getattr(exc.orig, "sqlstate", None) == "23505":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with these details already exists.",
+            ) from None
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Registration could not be completed.",
+        ) from None
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Registration could not be completed.",
+        ) from None
+
+    return {
+        "message": "Registration successful. Email verification pending.",
+        "email_verification_required": True,
+    }
