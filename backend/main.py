@@ -13,6 +13,7 @@ from database import (
 
 from schemas import RegistrationSchema
 from captcha import verify_captcha
+from email_service import send_registration_otp
 
 app = FastAPI(
     title="LifeQuest API",
@@ -44,7 +45,7 @@ async def validation_exception_handler(
         })
 
     return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content={
             "message": "Validation failed.",
             "errors": errors,
@@ -136,7 +137,7 @@ async def register(
             )
 
         # Execute secure registration transaction
-        await run_in_threadpool(
+        otp = await run_in_threadpool(
             insert_registered_user,
             registration,
             ip_address,
@@ -162,7 +163,28 @@ async def register(
             detail="Registration could not be completed.",
         ) from None
 
+        # Send the registration OTP through email
+    email_sent = await run_in_threadpool(
+        send_registration_otp,
+        registration.email,
+        otp,
+    )
+
+    if not email_sent:
+        return {
+            "message": (
+                "Registration successful, but the verification "
+                "email could not be sent. Please request a new OTP."
+            ),
+            "email_verification_required": True,
+            "email_sent": False,
+        }
+
     return {
-        "message": "Registration successful. Email verification pending.",
+        "message": (
+            "Registration successful. "
+            "Verification code sent to your email."
+        ),
         "email_verification_required": True,
+        "email_sent": True,
     }

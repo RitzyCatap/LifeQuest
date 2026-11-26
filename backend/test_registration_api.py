@@ -50,6 +50,13 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+        self.email_mock = self.start_patch(
+            patch(
+                "main.send_registration_otp",
+                return_value=True,
+            )
+        )
+
     def start_patch(self, patcher):
         mocked = patcher.start()
         self.addCleanup(patcher.stop)
@@ -73,9 +80,58 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
             response.json()["email_verification_required"]
         )
 
+        self.assertTrue(
+            response.json()["email_sent"]
+        )
+
+        self.assertEqual(
+            response.json()["message"],
+            "Registration successful. "
+            "Verification code sent to your email.",
+        )
+
         self.captcha_mock.assert_awaited_once()
         self.duplicates_mock.assert_called_once()
         self.insert_mock.assert_called_once()
+
+        self.email_mock.assert_called_once_with(
+            self.data["email"].strip().lower(),
+            "123456",
+        )
+
+        self.assertNotIn("123456", response.text)
+
+    async def test_email_delivery_failure(self):
+        self.email_mock.return_value = False
+
+        response = await self.register()
+
+        self.assertEqual(response.status_code, 201)
+
+        self.assertTrue(
+            response.json()["email_verification_required"]
+        )
+
+        self.assertFalse(
+            response.json()["email_sent"]
+        )
+
+        self.assertEqual(
+            response.json()["message"],
+            "Registration successful, but the verification "
+            "email could not be sent. Please request a new OTP.",
+        )
+
+        self.captcha_mock.assert_awaited_once()
+        self.duplicates_mock.assert_called_once()
+        self.insert_mock.assert_called_once()
+
+        self.email_mock.assert_called_once_with(
+            self.data["email"].strip().lower(),
+            "123456",
+        )
+
+        self.assertNotIn("123456", response.text)
 
     async def test_failed_captcha(self):
         self.captcha_mock.return_value = False
@@ -86,6 +142,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
 
         self.duplicates_mock.assert_not_called()
         self.insert_mock.assert_not_called()
+        self.email_mock.assert_not_called()
 
     async def test_duplicate_id_number(self):
         self.duplicates_mock.return_value["id_exists"] = True
@@ -94,6 +151,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 409)
         self.insert_mock.assert_not_called()
+        self.email_mock.assert_not_called()
 
     async def test_duplicate_email(self):
         self.duplicates_mock.return_value["email_exists"] = True
@@ -102,6 +160,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 409)
         self.insert_mock.assert_not_called()
+        self.email_mock.assert_not_called()
 
     async def test_duplicate_username(self):
         self.duplicates_mock.return_value["username_exists"] = True
@@ -110,6 +169,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 409)
         self.insert_mock.assert_not_called()
+        self.email_mock.assert_not_called()
 
     async def test_missing_captcha_token(self):
         self.data.pop("captcha_token")
@@ -120,6 +180,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
 
         self.captcha_mock.assert_not_called()
         self.insert_mock.assert_not_called()
+        self.email_mock.assert_not_called()
 
     async def test_invalid_registration_data(self):
         self.data["username"] = "a"
@@ -130,6 +191,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
 
         self.captcha_mock.assert_not_called()
         self.insert_mock.assert_not_called()
+        self.email_mock.assert_not_called()
 
     async def test_privacy_consent_required(self):
         self.data["privacy_consent"] = False
@@ -140,6 +202,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
 
         self.captcha_mock.assert_not_called()
         self.insert_mock.assert_not_called()
+        self.email_mock.assert_not_called()
 
     async def test_concurrent_duplicate_registration(self):
 
@@ -155,6 +218,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
         response = await self.register()
 
         self.assertEqual(response.status_code, 409)
+        self.email_mock.assert_not_called()
 
     async def test_database_check_failure(self):
         self.duplicates_mock.side_effect = SQLAlchemyError(
@@ -171,6 +235,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
         )
 
         self.insert_mock.assert_not_called()
+        self.email_mock.assert_not_called()
 
     async def test_database_insertion_failure(self):
         self.insert_mock.side_effect = SQLAlchemyError(
@@ -185,6 +250,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
             "Internal database failure",
             response.text,
         )
+        self.email_mock.assert_not_called()
 
     async def test_sensitive_information_not_exposed(self):
         response = await self.register()
@@ -231,6 +297,7 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
         )
 
         self.insert_mock.assert_not_called()
+        self.email_mock.assert_not_called()
 
 
 if __name__ == "__main__":
