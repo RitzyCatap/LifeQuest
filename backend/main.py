@@ -9,9 +9,14 @@ from database import (
     get_security_questions,
     check_registration_duplicates,
     insert_registered_user,
+    verify_registration_otp,
 )
 
-from schemas import RegistrationSchema
+from schemas import (
+    RegistrationSchema,
+    OTPVerificationSchema,
+)
+
 from captcha import verify_captcha
 from email_service import send_registration_otp
 
@@ -188,3 +193,76 @@ async def register(
         "email_verification_required": True,
         "email_sent": True,
     }
+
+
+# ==========================================
+# EMAIL OTP VERIFICATION ENDPOINT
+# ==========================================
+
+@app.post(
+    "/verify-email",
+    status_code=status.HTTP_200_OK,
+)
+async def verify_email(
+    verification: OTPVerificationSchema,
+    request: Request,
+):
+    # Collect request information for activity logging
+    ip_address = (
+        request.client.host
+        if request.client
+        else None
+    )
+
+    user_agent = request.headers.get("user-agent")
+
+    try:
+        # Execute secure OTP verification transaction
+        result = await run_in_threadpool(
+            verify_registration_otp,
+            verification.email,
+            verification.otp.get_secret_value(),
+            ip_address,
+            user_agent,
+        )
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Email verification could not be completed.",
+        ) from None
+
+    # Successful verification
+    if result == "verified":
+        return {
+            "message": "Email verified successfully.",
+            "email_verified": True,
+        }
+
+    # Maximum OTP attempts reached
+    if result == "attempts_exceeded":
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                "Maximum OTP attempts reached. "
+                "Please request a new OTP."
+            ),
+        )
+
+    # Invalid, expired, consumed, or unavailable OTP
+    if result in {
+        "invalid_otp",
+        "otp_expired",
+        "otp_used",
+        "already_verified",
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or unavailable verification code.",
+        )
+
+    # Handle unexpected verification results
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Email verification could not be completed.",
+    )
