@@ -807,3 +807,11 @@ GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE public.users TO lifequest_app;
 
 \unrestrict lWEXUpTXDDvDhPOp8r95ULBBUNVngciWQB9874SnhcvjNHnA9iN4DGaKkcVoSlT
 
+
+-- Case-insensitive registration uniqueness
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_unique
+ON public.users (LOWER(email));
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_unique
+ON public.users (LOWER(username));
