@@ -83,3 +83,56 @@ if AES_ENCRYPTION_KEY == OTP_SECRET_KEY:
     raise RuntimeError(
         "AES and OTP secret keys must be different."
     )
+
+
+# Google reCAPTCHA v2 Configuration
+RECAPTCHA_SITE_KEY = os.getenv("RECAPTCHA_SITE_KEY")
+RECAPTCHA_SECRET_KEY = os.getenv("RECAPTCHA_SECRET_KEY")
+
+if not RECAPTCHA_SITE_KEY:
+    raise ValueError("RECAPTCHA_SITE_KEY is not configured.")
+
+if not RECAPTCHA_SECRET_KEY:
+    raise ValueError("RECAPTCHA_SECRET_KEY is not configured.")
+
+
+# Application Environment
+APP_ENV = os.getenv("APP_ENV", "production").strip().lower()
+
+if APP_ENV not in {"development", "production"}:
+    raise ValueError("Invalid APP_ENV configuration.")
+
+
+# CAPTCHA Allowed Hostnames
+RECAPTCHA_ALLOWED_HOSTNAMES = {
+    hostname.strip().lower()
+    for hostname in os.getenv(
+        "RECAPTCHA_ALLOWED_HOSTNAMES", ""
+    ).split(",")
+    if hostname.strip()
+}
+
+if not RECAPTCHA_ALLOWED_HOSTNAMES:
+    raise ValueError(
+        "RECAPTCHA_ALLOWED_HOSTNAMES is not configured."
+    )
+
+
+# Prevent development testing keys in production
+RECAPTCHA_TEST_SITE_KEY = (
+    "6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI"
+)
+
+RECAPTCHA_TEST_SECRET_KEY = (
+    "6LeIxAcTAAAAAGG-vFI1TnRWxMZNFuojJ4WifJWe"
+)
+
+RECAPTCHA_USING_TEST_KEYS = (
+    RECAPTCHA_SITE_KEY == RECAPTCHA_TEST_SITE_KEY
+    or RECAPTCHA_SECRET_KEY == RECAPTCHA_TEST_SECRET_KEY
+)
+
+if APP_ENV != "development" and RECAPTCHA_USING_TEST_KEYS:
+    raise ValueError(
+        "reCAPTCHA testing keys are not allowed in production."
+    )
