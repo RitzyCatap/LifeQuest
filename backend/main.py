@@ -10,11 +10,13 @@ from database import (
     check_registration_duplicates,
     insert_registered_user,
     verify_registration_otp,
+    resend_registration_otp,
 )
 
 from schemas import (
     RegistrationSchema,
     OTPVerificationSchema,
+    OTPResendSchema,
 )
 
 from captcha import verify_captcha
@@ -168,7 +170,7 @@ async def register(
             detail="Registration could not be completed.",
         ) from None
 
-        # Send the registration OTP through email
+    # Send the registration OTP through email
     email_sent = await run_in_threadpool(
         send_registration_otp,
         registration.email,
@@ -265,4 +267,79 @@ async def verify_email(
     raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail="Email verification could not be completed.",
+    )
+
+
+# ==========================================
+# REGISTRATION OTP RESEND ENDPOINT
+# ==========================================
+
+@app.post(
+    "/resend-otp",
+    status_code=status.HTTP_200_OK,
+)
+async def resend_otp(
+    resend_request: OTPResendSchema,
+    request: Request,
+):
+    # Collect request information for activity logging.
+    ip_address = (
+        request.client.host
+        if request.client
+        else None
+    )
+
+    user_agent = request.headers.get("user-agent")
+
+    # Generic response to reduce email enumeration.
+    generic_response = {
+        "message": (
+            "If your account is eligible, a new "
+            "verification code will be sent to your email."
+        )
+    }
+
+    try:
+        # Execute secure OTP resend transaction.
+        result, otp = await run_in_threadpool(
+            resend_registration_otp,
+            resend_request.email,
+            ip_address,
+            user_agent,
+        )
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="OTP resend could not be completed.",
+        ) from None
+
+    # Send the newly generated OTP through email.
+    if result == "sent" and otp is not None:
+
+        await run_in_threadpool(
+            send_registration_otp,
+            resend_request.email,
+            otp,
+        )
+
+        # Never expose the OTP or email delivery status.
+        return generic_response
+
+    # Return the same response for unavailable,
+    # ineligible, or restricted resend requests.
+    if result in {
+        "invalid_account",
+        "already_verified",
+        "otp_unavailable",
+        "cooldown",
+        "resend_limit_reached",
+        "generation_failed",
+    }:
+        return generic_response
+
+    # Handle unexpected database results.
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="OTP resend could not be completed.",
     )

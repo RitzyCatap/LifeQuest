@@ -776,3 +776,51 @@ class OTPVerificationSchema(BaseModel):
             )
 
         return value
+    
+
+# ==========================================
+# OTP RESEND REQUEST SCHEMA
+# ==========================================
+
+class OTPResendSchema(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
+    email: EmailStr
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def validate_email_input(cls, value):
+
+        if not isinstance(value, str) or not value:
+            raise ValueError(
+                "Please enter a valid email address."
+            )
+
+        if any(char.isspace() for char in value):
+            raise ValueError(
+                "Email must not contain spaces."
+            )
+
+        if len(value) > 100:
+            raise ValueError(
+                "Email must not exceed 100 characters."
+            )
+
+        return value.lower()
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+
+        value = value.lower()
+
+        if len(value) > 100:
+            raise ValueError(
+                "Email must not exceed 100 characters."
+            )
+
+        return value

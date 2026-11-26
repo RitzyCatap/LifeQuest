@@ -14,6 +14,8 @@ from config import (
     OTP_SECRET_KEY,
     OTP_EXPIRY_MINUTES,
     OTP_MAX_ATTEMPTS,
+    OTP_MAX_RESENDS,
+    OTP_RESEND_COOLDOWN_SECONDS,
 )
 
 from security import (
@@ -432,8 +434,8 @@ def verify_registration_otp(
                     used_at
                 FROM public.email_otps
                 WHERE user_id = :user_id
-                  AND LOWER(email) = LOWER(:email)
-                  AND purpose = 'registration'
+                AND LOWER(email) = LOWER(:email)
+                AND purpose = 'registration'
                 ORDER BY created_at DESC, otp_id DESC
                 LIMIT 1
                 FOR UPDATE
@@ -555,3 +557,251 @@ def verify_registration_otp(
         )
 
         return "verified"
+
+
+# ==========================================
+# SECURE REGISTRATION OTP RESEND
+# ==========================================
+
+def resend_registration_otp(
+    email: str,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> tuple[str, str | None]:
+
+    with engine.begin() as connection:
+
+        # Lock the user record to prevent concurrent
+        # resend and verification operations.
+        user = connection.execute(
+            text("""
+                SELECT
+                    id_number,
+                    is_verified
+                FROM public.users
+                WHERE LOWER(email) = LOWER(:email)
+                FOR UPDATE
+            """),
+            {"email": email},
+        ).mappings().one_or_none()
+
+        if user is None:
+            return "invalid_account", None
+
+        user_id = user["id_number"]
+
+        # Helper for recording resend outcomes.
+        def log_resend(
+            description: str,
+            event_status: str,
+        ) -> None:
+
+            connection.execute(
+                text("""
+                    INSERT INTO public.activity_logs (
+                        user_id,
+                        event_type,
+                        event_description,
+                        event_status,
+                        ip_address,
+                        user_agent
+                    )
+                    VALUES (
+                        :user_id,
+                        'OTP_RESEND',
+                        :description,
+                        :event_status,
+                        CAST(:ip_address AS inet),
+                        :user_agent
+                    )
+                """),
+                {
+                    "user_id": user_id,
+                    "description": description,
+                    "event_status": event_status,
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                },
+            )
+
+        # Prevent OTP resend for verified accounts.
+        if user["is_verified"]:
+            log_resend(
+                "OTP resend requested for an already verified account.",
+                "blocked",
+            )
+
+            return "already_verified", None
+
+        # Retrieve and lock the latest registration OTP.
+        otp_record = connection.execute(
+            text("""
+                SELECT
+                    otp_id,
+                    resend_count,
+                    last_sent_at,
+                    used_at
+                FROM public.email_otps
+                WHERE user_id = :user_id
+                AND LOWER(email) = LOWER(:email)
+                AND purpose = 'registration'
+                ORDER BY created_at DESC, otp_id DESC
+                LIMIT 1
+                FOR UPDATE
+            """),
+            {
+                "user_id": user_id,
+                "email": email,
+            },
+        ).mappings().one_or_none()
+
+        if otp_record is None:
+            log_resend(
+                "No registration OTP available for resend.",
+                "failure",
+            )
+
+            return "otp_unavailable", None
+
+        current_time = datetime.now(timezone.utc)
+
+        # Prevent reuse of an already consumed OTP record.
+        if otp_record["used_at"] is not None:
+            log_resend(
+                "Latest registration OTP is already consumed.",
+                "blocked",
+            )
+
+            return "otp_unavailable", None
+
+        # Enforce the maximum resend count.
+        if otp_record["resend_count"] >= OTP_MAX_RESENDS:
+            log_resend(
+                "Maximum OTP resend limit reached.",
+                "blocked",
+            )
+
+            return "resend_limit_reached", None
+
+        # Enforce the resend cooldown.
+        next_allowed_time = (
+            otp_record["last_sent_at"]
+            + timedelta(
+                seconds=OTP_RESEND_COOLDOWN_SECONDS
+            )
+        )
+
+        if current_time < next_allowed_time:
+            log_resend(
+                "OTP resend requested during cooldown.",
+                "blocked",
+            )
+
+            return "cooldown", None
+
+                # Retrieve previously issued registration OTP hashes.
+        previous_otp_hashes = set(
+            connection.execute(
+                text("""
+                    SELECT otp_hash
+                    FROM public.email_otps
+                    WHERE user_id = :user_id
+                      AND LOWER(email) = LOWER(:email)
+                      AND purpose = 'registration'
+                """),
+                {
+                    "user_id": user_id,
+                    "email": email,
+                },
+            ).scalars().all()
+        )
+
+        # Generate an OTP that differs from all
+        # previously issued registration OTPs.
+        for _ in range(10):
+
+            otp = generate_otp()
+
+            otp_hash = hash_otp(
+                otp,
+                OTP_SECRET_KEY,
+            )
+
+            if otp_hash not in previous_otp_hashes:
+                break
+
+        else:
+            log_resend(
+                "Unable to generate a distinct registration OTP.",
+                "failure",
+            )
+
+            return "generation_failed", None
+
+        expires_at = current_time + timedelta(
+            minutes=OTP_EXPIRY_MINUTES
+        )
+
+        new_resend_count = (
+            otp_record["resend_count"] + 1
+        )
+
+        # Invalidate the previous OTP.
+        connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET used_at = :used_at
+                WHERE otp_id = :otp_id
+            """),
+            {
+                "used_at": current_time,
+                "otp_id": otp_record["otp_id"],
+            },
+        )
+
+        # Insert the newly generated OTP.
+        connection.execute(
+            text("""
+                INSERT INTO public.email_otps (
+                    user_id,
+                    email,
+                    purpose,
+                    otp_hash,
+                    created_at,
+                    expires_at,
+                    attempt_count,
+                    resend_count,
+                    last_sent_at
+                )
+                VALUES (
+                    :user_id,
+                    :email,
+                    'registration',
+                    :otp_hash,
+                    :created_at,
+                    :expires_at,
+                    0,
+                    :resend_count,
+                    :last_sent_at
+                )
+            """),
+            {
+                "user_id": user_id,
+                "email": email,
+                "otp_hash": otp_hash,
+                "created_at": current_time,
+                "expires_at": expires_at,
+                "resend_count": new_resend_count,
+                "last_sent_at": current_time,
+            },
+        )
+
+        # Record successful OTP resend.
+        log_resend(
+            "New registration OTP generated successfully.",
+            "success",
+        )
+
+    # Return OTP internally for email delivery only.
+    # Never expose this value in the API response or logs.
+    return "sent", otp
