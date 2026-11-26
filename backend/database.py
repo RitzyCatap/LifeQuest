@@ -38,3 +38,48 @@ def get_security_questions():
         )
 
         return [dict(row) for row in result.mappings()]
+
+
+
+
+# ==========================================
+# REGISTRATION UNIQUENESS CHECKS
+# ==========================================
+
+def check_registration_duplicates(
+    id_number: str,
+    email: str,
+    username: str,
+) -> dict[str, bool]:
+
+    with engine.connect() as connection:
+
+        result = connection.execute(
+            text("""
+                SELECT
+                    EXISTS (
+                        SELECT 1
+                        FROM public.users
+                        WHERE id_number = :id_number
+                    ) AS id_exists,
+
+                    EXISTS (
+                        SELECT 1
+                        FROM public.users
+                        WHERE LOWER(email) = LOWER(:email)
+                    ) AS email_exists,
+
+                    EXISTS (
+                        SELECT 1
+                        FROM public.users
+                        WHERE LOWER(username) = LOWER(:username)
+                    ) AS username_exists
+            """),
+            {
+                "id_number": id_number,
+                "email": email,
+                "username": username,
+            },
+        )
+
+        return dict(result.mappings().one())
