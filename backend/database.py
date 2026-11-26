@@ -13,6 +13,7 @@ from config import (
     AES_ENCRYPTION_KEY,
     OTP_SECRET_KEY,
     OTP_EXPIRY_MINUTES,
+    OTP_MAX_ATTEMPTS,
 )
 
 from security import (
@@ -21,6 +22,7 @@ from security import (
     encrypt_sensitive_data,
     generate_otp,
     hash_otp,
+    verify_otp,
 )
 
 # Load configuration from backend/.env
@@ -347,3 +349,209 @@ def insert_registered_user(
     # Return OTP internally for email delivery only.
     # Never include this in the API response or logs.
     return otp
+
+
+# ==========================================
+# SECURE REGISTRATION OTP VERIFICATION
+# ==========================================
+
+def verify_registration_otp(
+    email: str,
+    otp: str,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> str:
+
+    with engine.begin() as connection:
+
+        # Lock the user record to prevent concurrent
+        # verification and resend operations.
+        user = connection.execute(
+            text("""
+                SELECT
+                    id_number,
+                    is_verified
+                FROM public.users
+                WHERE LOWER(email) = LOWER(:email)
+                FOR UPDATE
+            """),
+            {"email": email},
+        ).mappings().one_or_none()
+
+        if user is None:
+            return "invalid_otp"
+
+        user_id = user["id_number"]
+
+        # Helper for recording verification outcomes.
+        def log_verification(
+            description: str,
+            event_status: str,
+        ) -> None:
+
+            connection.execute(
+                text("""
+                    INSERT INTO public.activity_logs (
+                        user_id,
+                        event_type,
+                        event_description,
+                        event_status,
+                        ip_address,
+                        user_agent
+                    )
+                    VALUES (
+                        :user_id,
+                        'EMAIL_VERIFICATION',
+                        :description,
+                        :event_status,
+                        CAST(:ip_address AS inet),
+                        :user_agent
+                    )
+                """),
+                {
+                    "user_id": user_id,
+                    "description": description,
+                    "event_status": event_status,
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                },
+            )
+
+        # Prevent repeated account verification.
+        if user["is_verified"]:
+            return "already_verified"
+
+        # Retrieve and lock the latest registration OTP.
+        otp_record = connection.execute(
+            text("""
+                SELECT
+                    otp_id,
+                    otp_hash,
+                    expires_at,
+                    attempt_count,
+                    used_at
+                FROM public.email_otps
+                WHERE user_id = :user_id
+                  AND LOWER(email) = LOWER(:email)
+                  AND purpose = 'registration'
+                ORDER BY created_at DESC, otp_id DESC
+                LIMIT 1
+                FOR UPDATE
+            """),
+            {
+                "user_id": user_id,
+                "email": email,
+            },
+        ).mappings().one_or_none()
+
+        if otp_record is None:
+            log_verification(
+                "No registration OTP available.",
+                "failure",
+            )
+
+            return "invalid_otp"
+
+        current_time = datetime.now(timezone.utc)
+
+        # Prevent reuse of an already consumed OTP.
+        if otp_record["used_at"] is not None:
+            log_verification(
+                "Attempted reuse of a consumed OTP.",
+                "blocked",
+            )
+
+            return "otp_used"
+
+        # Enforce OTP expiration.
+        if otp_record["expires_at"] <= current_time:
+            log_verification(
+                "Registration OTP has expired.",
+                "failure",
+            )
+
+            return "otp_expired"
+
+        # Enforce the maximum number of attempts.
+        if otp_record["attempt_count"] >= OTP_MAX_ATTEMPTS:
+            log_verification(
+                "Maximum OTP attempts reached.",
+                "blocked",
+            )
+
+            return "attempts_exceeded"
+
+        # Verify the submitted OTP against its hash.
+        otp_valid = verify_otp(
+            otp,
+            otp_record["otp_hash"],
+            OTP_SECRET_KEY,
+        )
+
+        if not otp_valid:
+
+            new_attempt_count = (
+                otp_record["attempt_count"] + 1
+            )
+
+            connection.execute(
+                text("""
+                    UPDATE public.email_otps
+                    SET attempt_count = :attempt_count
+                    WHERE otp_id = :otp_id
+                """),
+                {
+                    "attempt_count": new_attempt_count,
+                    "otp_id": otp_record["otp_id"],
+                },
+            )
+
+            if new_attempt_count >= OTP_MAX_ATTEMPTS:
+                log_verification(
+                    "Maximum OTP attempts reached.",
+                    "blocked",
+                )
+
+                return "attempts_exceeded"
+
+            log_verification(
+                "Incorrect registration OTP.",
+                "failure",
+            )
+
+            return "invalid_otp"
+
+        # Mark the OTP as consumed.
+        connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET used_at = :used_at
+                WHERE otp_id = :otp_id
+            """),
+            {
+                "used_at": current_time,
+                "otp_id": otp_record["otp_id"],
+            },
+        )
+
+        # Mark the user's email as verified.
+        connection.execute(
+            text("""
+                UPDATE public.users
+                SET
+                    is_verified = TRUE,
+                    updated_at = :updated_at
+                WHERE id_number = :user_id
+            """),
+            {
+                "updated_at": current_time,
+                "user_id": user_id,
+            },
+        )
+
+        log_verification(
+            "Email verification completed successfully.",
+            "success",
+        )
+
+        return "verified"

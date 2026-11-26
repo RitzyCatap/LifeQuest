@@ -714,3 +714,65 @@ class RegistrationSchema(BaseModel):
             raise ValueError("Passwords do not match.")
 
         return self
+
+
+# ==========================================
+# EMAIL OTP VERIFICATION SCHEMA
+# ==========================================
+
+class OTPVerificationSchema(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
+    email: EmailStr
+    otp: SecretStr
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def validate_email_input(cls, value):
+
+        if not isinstance(value, str) or not value:
+            raise ValueError(
+                "Please enter a valid email address."
+            )
+
+        if any(char.isspace() for char in value):
+            raise ValueError(
+                "Email must not contain spaces."
+            )
+
+        if len(value) > 100:
+            raise ValueError(
+                "Email must not exceed 100 characters."
+            )
+
+        return value.lower()
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+
+        value = value.lower()
+
+        if len(value) > 100:
+            raise ValueError(
+                "Email must not exceed 100 characters."
+            )
+
+        return value
+
+    @field_validator("otp")
+    @classmethod
+    def validate_otp(cls, value: SecretStr) -> SecretStr:
+
+        otp = value.get_secret_value()
+
+        if not re.fullmatch(r"[0-9]{6}", otp):
+            raise ValueError(
+                "OTP must contain exactly 6 digits."
+            )
+
+        return value
