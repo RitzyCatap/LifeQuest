@@ -136,3 +136,23 @@ if APP_ENV != "development" and RECAPTCHA_USING_TEST_KEYS:
     raise ValueError(
         "reCAPTCHA testing keys are not allowed in production."
     )
+
+
+
+# ==========================================
+# Gmail SMTP Configuration
+# ==========================================
+
+SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USERNAME = os.getenv("SMTP_USERNAME")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
+SMTP_SENDER_NAME = os.getenv("SMTP_SENDER_NAME", "LifeQuest")
+
+SMTP_TIMEOUT_SECONDS = 15
+
+if not SMTP_USERNAME:
+    raise ValueError("SMTP_USERNAME is not configured.")
+
+if not SMTP_PASSWORD:
+    raise ValueError("SMTP_PASSWORD is not configured.")
