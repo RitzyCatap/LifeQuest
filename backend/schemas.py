@@ -824,3 +824,77 @@ class OTPResendSchema(BaseModel):
             )
 
         return value
+    
+
+# ==========================================
+# LOGIN REQUEST SCHEMA
+# ==========================================
+
+class LoginSchema(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
+    username: str
+    password: SecretStr
+
+    # ======================================
+    # LOGIN USERNAME VALIDATION
+    # ======================================
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+
+        if not value or not value.strip():
+            raise ValueError("Username is required.")
+
+        if not (
+            MIN_USERNAME_LENGTH
+            <= len(value)
+            <= MAX_USERNAME_LENGTH
+        ):
+            raise ValueError(
+                "Username must be 6–20 characters."
+            )
+
+        if not re.fullmatch(r"[A-Za-z0-9]+", value):
+            raise ValueError(
+                "Username may contain letters and numbers only."
+            )
+
+        if not re.match(r"[A-Za-z]", value):
+            raise ValueError(
+                "Username must start with a letter."
+            )
+
+        return value
+
+    # ======================================
+    # LOGIN PASSWORD VALIDATION
+    # ======================================
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        password = value.get_secret_value()
+
+        if not password:
+            raise ValueError("Password is required.")
+
+        if not (
+            MIN_PASSWORD_LENGTH
+            <= len(password)
+            <= MAX_PASSWORD_LENGTH
+        ):
+            raise ValueError(
+                "Password must be 8–64 characters."
+            )
+
+        return value

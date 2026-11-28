@@ -1,13 +1,17 @@
 import os
+import secrets
+
+from ipaddress import ip_address as parse_ip_address
+from math import ceil
 from pathlib import Path
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, Connection
 
 from datetime import datetime, timedelta, timezone
 
-from schemas import RegistrationSchema
+from schemas import RegistrationSchema, LoginSchema
 
 from config import (
     AES_ENCRYPTION_KEY,
@@ -16,10 +20,17 @@ from config import (
     OTP_MAX_ATTEMPTS,
     OTP_MAX_RESENDS,
     OTP_RESEND_COOLDOWN_SECONDS,
+    FORGOT_PASSWORD_THRESHOLD,
+    LOCKOUT_FAILURE_THRESHOLD,
+    LOCKOUT_DURATIONS,
+    IP_BLOCK_THRESHOLD,
+    IP_BLOCK_WINDOW_MINUTES,
+    IP_BLOCK_DURATION_MINUTES,
 )
 
 from security import (
     hash_password,
+    verify_password,
     hash_security_answer,
     encrypt_sensitive_data,
     generate_otp,
@@ -43,6 +54,17 @@ engine = create_engine(
     database_url,
     pool_pre_ping=True,
     hide_parameters=True,
+)
+
+# ==========================================
+# DUMMY PASSWORD HASH
+# ==========================================
+
+# Used to reduce timing differences between
+# existing and nonexistent login accounts.
+
+DUMMY_PASSWORD_HASH = hash_password(
+    secrets.token_urlsafe(32)
 )
 
 
@@ -706,8 +728,8 @@ def resend_registration_otp(
                     SELECT otp_hash
                     FROM public.email_otps
                     WHERE user_id = :user_id
-                      AND LOWER(email) = LOWER(:email)
-                      AND purpose = 'registration'
+                    AND LOWER(email) = LOWER(:email)
+                    AND purpose = 'registration'
                 """),
                 {
                     "user_id": user_id,
@@ -805,3 +827,1361 @@ def resend_registration_otp(
     # Return OTP internally for email delivery only.
     # Never expose this value in the API response or logs.
     return "sent", otp
+
+
+# ==========================================
+# SECURE LOGIN CREDENTIAL VERIFICATION
+# ==========================================
+
+def verify_login_credentials(
+    login: LoginSchema,
+) -> tuple[str, str | None]:
+
+    """
+    Verify submitted login credentials.
+
+    Internal results:
+        invalid_credentials
+        email_not_verified
+        credentials_verified
+
+    Successful password verification does not
+    create an authenticated session.
+    """
+
+    username = login.username
+    password = login.password.get_secret_value()
+
+    # ======================================
+    # 1. RETRIEVE ACCOUNT
+    # ======================================
+
+    with engine.connect() as connection:
+
+        user = connection.execute(
+            text("""
+                SELECT
+                    id_number,
+                    password_hash,
+                    is_verified
+                FROM public.users
+                WHERE LOWER(username) = LOWER(:username)
+            """),
+            {
+                "username": username,
+            },
+        ).mappings().one_or_none()
+
+    # ======================================
+    # 2. HANDLE NONEXISTENT ACCOUNT
+    # ======================================
+
+    if user is None:
+
+        verify_password(
+            password,
+            DUMMY_PASSWORD_HASH,
+        )
+
+        return "invalid_credentials", None
+
+    # ======================================
+    # 3. VERIFY PASSWORD
+    # ======================================
+
+    password_valid = verify_password(
+        password,
+        user["password_hash"],
+    )
+
+    if not password_valid:
+
+        return "invalid_credentials", None
+
+    # ======================================
+    # 4. CHECK EMAIL VERIFICATION STATUS
+    # ======================================
+
+    if not user["is_verified"]:
+
+        return "email_not_verified", None
+
+    # ======================================
+    # 5. CREDENTIALS VERIFIED
+    # ======================================
+
+    return (
+        "credentials_verified",
+        user["id_number"],
+    )
+
+
+# ==========================================
+# FAILED LOGIN ATTEMPT RECORDING
+# ==========================================
+
+def record_failed_login_attempt(
+    connection: Connection,
+    username: str,
+    ip_address: str,
+    user_id: str | None = None,
+    user_agent: str | None = None,
+) -> None:
+
+    """
+    Record a failed credential verification attempt
+    and its corresponding security audit event.
+
+    The caller manages the database transaction.
+
+    Passwords, password hashes, OTPs, and session
+    tokens must never be passed to this function.
+    """
+
+    # ======================================
+    # 1. VALIDATE AND NORMALIZE IP ADDRESS
+    # ======================================
+
+    parsed_ip = parse_ip_address(ip_address)
+
+    # Normalize IPv4-mapped IPv6 addresses.
+
+    mapped_ip = getattr(
+        parsed_ip,
+        "ipv4_mapped",
+        None,
+    )
+
+    if mapped_ip is not None:
+        parsed_ip = mapped_ip
+
+    normalized_ip = str(parsed_ip)
+
+    # ======================================
+    # 2. LIMIT UNTRUSTED LOG DATA
+    # ======================================
+
+    attempted_username = (
+        username.replace("\x00", "")[:255]
+    )
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    # ======================================
+    # 3. RECORD FAILED LOGIN ATTEMPT
+    # ======================================
+
+    connection.execute(
+        text("""
+            INSERT INTO public.login_attempts (
+                user_id,
+                attempted_username,
+                ip_address,
+                is_successful,
+                failure_reason,
+                attempted_at
+            )
+            VALUES (
+                :user_id,
+                :attempted_username,
+                CAST(:ip_address AS inet),
+                FALSE,
+                :failure_reason,
+                clock_timestamp()
+            )
+        """),
+        {
+            "user_id": user_id,
+            "attempted_username": attempted_username,
+            "ip_address": normalized_ip,
+            "failure_reason": "invalid_credentials",
+        },
+    )
+
+    # ======================================
+    # 4. RECORD SECURITY AUDIT EVENT
+    # ======================================
+
+    connection.execute(
+        text("""
+            INSERT INTO public.activity_logs (
+                user_id,
+                username_typed,
+                event_type,
+                event_description,
+                event_status,
+                ip_address,
+                user_agent,
+                created_at
+            )
+            VALUES (
+                :user_id,
+                :username_typed,
+                :event_type,
+                :event_description,
+                :event_status,
+                CAST(:ip_address AS inet),
+                :user_agent,
+                clock_timestamp()
+            )
+        """),
+        {
+            "user_id": user_id,
+            "username_typed": attempted_username,
+            "event_type": "LOGIN_FAILED",
+            "event_description": (
+                "Login failed due to invalid credentials."
+            ),
+            "event_status": "failure",
+            "ip_address": normalized_ip,
+            "user_agent": safe_user_agent,
+        },
+    )
+
+
+# ==========================================
+# ACCOUNT LOCKOUT STATUS CHECKING
+# ==========================================
+
+def get_account_lockout_status(
+    connection: Connection,
+    user_id: str,
+) -> dict:
+
+    """
+    Retrieve the current account lockout status.
+
+    Lock the parent user row to coordinate concurrent
+    authentication operations.
+
+    The caller must manage the database transaction.
+
+    This function does not reset failure counters
+    when a temporary lockout expires.
+    """
+
+    # ======================================
+    # 1. LOCK THE PARENT USER RECORD
+    # ======================================
+
+    existing_user = connection.execute(
+        text("""
+            SELECT id_number
+            FROM public.users
+            WHERE id_number = :user_id
+            FOR UPDATE
+        """),
+        {
+            "user_id": user_id,
+        },
+    ).scalar_one_or_none()
+
+    if existing_user is None:
+
+        raise ValueError(
+            "Account does not exist."
+        )
+
+    # ======================================
+    # 2. RETRIEVE ACCOUNT LOCKOUT RECORD
+    # ======================================
+
+    lockout = connection.execute(
+        text("""
+            SELECT
+                failed_attempts,
+                lockout_tier,
+                locked_until
+            FROM public.account_lockouts
+            WHERE user_id = :user_id
+            FOR UPDATE
+        """),
+        {
+            "user_id": user_id,
+        },
+    ).mappings().one_or_none()
+
+    # ======================================
+    # 3. HANDLE ACCOUNT WITHOUT FAILURES
+    # ======================================
+
+    if lockout is None:
+
+        return {
+            "is_locked": False,
+            "failed_attempts": 0,
+            "lockout_tier": 0,
+            "locked_until": None,
+            "remaining_seconds": 0,
+            "show_forgot_password": False,
+        }
+
+    # ======================================
+    # 4. RETRIEVE CURRENT DATABASE TIME
+    # ======================================
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    failed_attempts = lockout["failed_attempts"]
+
+    lockout_tier = lockout["lockout_tier"]
+
+    locked_until = lockout["locked_until"]
+
+    # ======================================
+    # 5. EVALUATE ACTIVE LOCKOUT
+    # ======================================
+
+    is_locked = (
+        locked_until is not None
+        and locked_until > current_time
+    )
+
+    remaining_seconds = 0
+
+    if is_locked:
+
+        remaining_seconds = ceil(
+            (
+                locked_until - current_time
+            ).total_seconds()
+        )
+
+    # ======================================
+    # 6. RETURN INTERNAL LOCKOUT STATUS
+    # ======================================
+
+    return {
+        "is_locked": is_locked,
+        "failed_attempts": failed_attempts,
+        "lockout_tier": lockout_tier,
+        "locked_until": locked_until,
+        "remaining_seconds": remaining_seconds,
+        "show_forgot_password": (
+            failed_attempts >= FORGOT_PASSWORD_THRESHOLD
+        ),
+    }
+
+
+# ==========================================
+# ACCOUNT FAILURE COUNTER AND LOCKOUT UPDATE
+# ==========================================
+
+def update_account_lockout(
+    connection: Connection,
+    user_id: str,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+
+    """
+    Increment the account failure counter and apply
+    progressive account lockouts.
+
+    The caller must manage the database transaction.
+
+    Only call this function after an invalid
+    credential attempt for an existing account.
+
+    Active lockouts are not extended by additional
+    login attempts.
+    """
+
+    # ======================================
+    # 1. NORMALIZE REQUEST METADATA
+    # ======================================
+
+    parsed_ip = parse_ip_address(ip_address)
+
+    mapped_ip = getattr(
+        parsed_ip,
+        "ipv4_mapped",
+        None,
+    )
+
+    if mapped_ip is not None:
+
+        parsed_ip = mapped_ip
+
+    normalized_ip = str(parsed_ip)
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    # ======================================
+    # 2. RETRIEVE AND LOCK ACCOUNT STATE
+    # ======================================
+
+    current_status = get_account_lockout_status(
+        connection,
+        user_id,
+    )
+
+    # Do not increment or extend an active lockout.
+
+    if current_status["is_locked"]:
+
+        return {
+            **current_status,
+            "counter_incremented": False,
+            "lockout_triggered": False,
+        }
+
+    # ======================================
+    # 3. INCREMENT FAILURE COUNTER
+    # ======================================
+
+    failed_attempts = (
+        current_status["failed_attempts"] + 1
+    )
+
+    lockout_tier = current_status["lockout_tier"]
+
+    locked_until = None
+
+    lockout_triggered = False
+
+    lockout_duration = 0
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    # ======================================
+    # 4. EVALUATE LOCKOUT THRESHOLD
+    # ======================================
+
+    if failed_attempts % LOCKOUT_FAILURE_THRESHOLD == 0:
+
+        maximum_tier = max(LOCKOUT_DURATIONS)
+
+        lockout_tier = min(
+            failed_attempts // LOCKOUT_FAILURE_THRESHOLD,
+            maximum_tier,
+        )
+
+        lockout_duration = LOCKOUT_DURATIONS[
+            lockout_tier
+        ]
+
+        locked_until = current_time + timedelta(
+            seconds=lockout_duration
+        )
+
+        lockout_triggered = True
+
+    # ======================================
+    # 5. INSERT OR UPDATE ACCOUNT LOCKOUT
+    # ======================================
+
+    connection.execute(
+        text("""
+            INSERT INTO public.account_lockouts (
+                user_id,
+                failed_attempts,
+                lockout_tier,
+                locked_until,
+                last_failed_at,
+                updated_at
+            )
+            VALUES (
+                :user_id,
+                :failed_attempts,
+                :lockout_tier,
+                :locked_until,
+                :current_time,
+                :current_time
+            )
+            ON CONFLICT (user_id)
+            DO UPDATE SET
+                failed_attempts = EXCLUDED.failed_attempts,
+                lockout_tier = EXCLUDED.lockout_tier,
+                locked_until = EXCLUDED.locked_until,
+                last_failed_at = EXCLUDED.last_failed_at,
+                updated_at = EXCLUDED.updated_at
+        """),
+        {
+            "user_id": user_id,
+            "failed_attempts": failed_attempts,
+            "lockout_tier": lockout_tier,
+            "locked_until": locked_until,
+            "current_time": current_time,
+        },
+    )
+
+    # ======================================
+    # 6. RECORD NEW LOCKOUT IN ACTIVITY LOG
+    # ======================================
+
+    if lockout_triggered:
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    user_agent,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    :event_type,
+                    :event_description,
+                    :event_status,
+                    CAST(:ip_address AS inet),
+                    :user_agent,
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": user_id,
+                "event_type": "ACCOUNT_LOCKOUT",
+                "event_description": (
+                    f"Account temporarily locked. "
+                    f"Tier {lockout_tier}; "
+                    f"duration: {lockout_duration} seconds; "
+                    f"failed attempts: {failed_attempts}."
+                ),
+                "event_status": "blocked",
+                "ip_address": normalized_ip,
+                "user_agent": safe_user_agent,
+            },
+        )
+
+    # ======================================
+    # 7. RETRIEVE UPDATED LOCKOUT STATUS
+    # ======================================
+
+    updated_status = get_account_lockout_status(
+        connection,
+        user_id,
+    )
+
+    return {
+        **updated_status,
+        "counter_incremented": True,
+        "lockout_triggered": lockout_triggered,
+    }
+
+
+# ==========================================
+# ACCOUNT LOCKOUT RESET
+# ==========================================
+
+def reset_account_lockout(
+    connection: Connection,
+    user_id: str,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> bool:
+
+    """
+    Reset account failure counters and lockout state
+    after successful authentication or authorized
+    password recovery.
+
+    The caller must manage the database transaction
+    and confirm that the required authentication
+    or recovery process has been completed.
+
+    Returns True if the account lockout state
+    was reset, otherwise False.
+    """
+
+    # ======================================
+    # 1. NORMALIZE REQUEST METADATA
+    # ======================================
+
+    parsed_ip = parse_ip_address(ip_address)
+
+    mapped_ip = getattr(
+        parsed_ip,
+        "ipv4_mapped",
+        None,
+    )
+
+    if mapped_ip is not None:
+
+        parsed_ip = mapped_ip
+
+    normalized_ip = str(parsed_ip)
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    # ======================================
+    # 2. RETRIEVE AND LOCK ACCOUNT STATE
+    # ======================================
+
+    current_status = get_account_lockout_status(
+        connection,
+        user_id,
+    )
+
+    # ======================================
+    # 3. CHECK WHETHER RESET IS NECESSARY
+    # ======================================
+
+    if (
+        current_status["failed_attempts"] == 0
+        and current_status["lockout_tier"] == 0
+        and current_status["locked_until"] is None
+    ):
+
+        return False
+
+    # ======================================
+    # 4. RESET ACCOUNT LOCKOUT STATE
+    # ======================================
+
+    connection.execute(
+        text("""
+            UPDATE public.account_lockouts
+            SET
+                failed_attempts = 0,
+                lockout_tier = 0,
+                locked_until = NULL,
+                last_failed_at = NULL,
+                updated_at = clock_timestamp()
+            WHERE user_id = :user_id
+        """),
+        {
+            "user_id": user_id,
+        },
+    )
+
+    # ======================================
+    # 5. RECORD RESET IN ACTIVITY LOG
+    # ======================================
+
+    connection.execute(
+        text("""
+            INSERT INTO public.activity_logs (
+                user_id,
+                event_type,
+                event_description,
+                event_status,
+                ip_address,
+                user_agent,
+                created_at
+            )
+            VALUES (
+                :user_id,
+                :event_type,
+                :event_description,
+                :event_status,
+                CAST(:ip_address AS inet),
+                :user_agent,
+                clock_timestamp()
+            )
+        """),
+        {
+            "user_id": user_id,
+            "event_type": "ACCOUNT_LOCKOUT_RESET",
+            "event_description": (
+                "Account lockout state and failure "
+                "counters were reset following "
+                "successful authentication or "
+                "authorized account recovery."
+            ),
+            "event_status": "success",
+            "ip_address": normalized_ip,
+            "user_agent": safe_user_agent,
+        },
+    )
+
+    # ======================================
+    # 6. RETURN RESET RESULT
+    # ======================================
+
+    return True
+
+
+# ==========================================
+# IP ADDRESS NORMALIZATION
+# ==========================================
+
+def normalize_ip_address(ip_address: str) -> str:
+
+    """
+    Validate and normalize an IPv4 or IPv6 address.
+
+    Convert IPv4-mapped IPv6 addresses into their
+    equivalent IPv4 representation.
+    """
+
+    parsed_ip = parse_ip_address(ip_address)
+
+    if getattr(parsed_ip, "scope_id", None) is not None:
+
+        raise ValueError(
+            "Scoped IP addresses are not supported."
+        )
+
+    mapped_ip = getattr(
+        parsed_ip,
+        "ipv4_mapped",
+        None,
+    )
+
+    if mapped_ip is not None:
+
+        parsed_ip = mapped_ip
+
+    return str(parsed_ip)
+
+
+# ==========================================
+# IP-BASED TRANSACTION LOCKING
+# ==========================================
+
+def acquire_ip_transaction_lock(
+    connection: Connection,
+    ip_address: str,
+) -> str:
+
+    """
+    Acquire a PostgreSQL transaction-level advisory
+    lock for a normalized IP address.
+
+    The caller must manage the database transaction.
+
+    The lock is automatically released when the
+    transaction commits or rolls back.
+    """
+
+    normalized_ip = normalize_ip_address(
+        ip_address
+    )
+
+    connection.execute(
+        text("""
+            SELECT pg_advisory_xact_lock(
+                hashtextextended(
+                    :lock_key,
+                    0
+                )
+            )
+        """),
+        {
+            "lock_key": (
+                f"lifequest:login-ip:{normalized_ip}"
+            ),
+        },
+    )
+
+    return normalized_ip
+
+
+# ==========================================
+# IP BLOCK STATUS CHECKING
+# ==========================================
+
+def get_ip_block_status(
+    connection: Connection,
+    ip_address: str,
+) -> dict:
+
+    """
+    Retrieve the current IP block status.
+
+    Supports temporary and indefinite IP blocks.
+
+    The caller must manage the database transaction.
+    This function does not modify existing records.
+    """
+
+    # ======================================
+    # 1. ACQUIRE IP TRANSACTION LOCK
+    # ======================================
+
+    normalized_ip = acquire_ip_transaction_lock(
+        connection,
+        ip_address,
+    )
+
+    # ======================================
+    # 2. RETRIEVE EXISTING IP BLOCK RECORD
+    # ======================================
+
+    block = connection.execute(
+        text("""
+            SELECT
+                failed_attempts,
+                blocked_at,
+                blocked_until,
+                block_reason,
+                is_active,
+                unblocked_at
+            FROM public.ip_blocks
+            WHERE ip_address = CAST(:ip_address AS inet)
+            FOR UPDATE
+        """),
+        {
+            "ip_address": normalized_ip,
+        },
+    ).mappings().one_or_none()
+
+    # ======================================
+    # 3. HANDLE IP WITHOUT BLOCK RECORD
+    # ======================================
+
+    if block is None:
+
+        return {
+            "ip_address": normalized_ip,
+            "is_blocked": False,
+            "is_indefinite": False,
+            "failed_attempts": 0,
+            "blocked_at": None,
+            "blocked_until": None,
+            "remaining_seconds": 0,
+            "block_reason": None,
+        }
+
+    # ======================================
+    # 4. RETRIEVE CURRENT DATABASE TIME
+    # ======================================
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    blocked_until = block["blocked_until"]
+
+    # ======================================
+    # 5. EVALUATE BLOCK STATUS
+    # ======================================
+
+    is_blocked = (
+        block["is_active"]
+        and (
+            blocked_until is None
+            or blocked_until > current_time
+        )
+    )
+
+    is_indefinite = (
+        is_blocked
+        and blocked_until is None
+    )
+
+    # ======================================
+    # 6. CALCULATE REMAINING BLOCK TIME
+    # ======================================
+
+    remaining_seconds = 0
+
+    if is_indefinite:
+
+        remaining_seconds = None
+
+    elif is_blocked:
+
+        remaining_seconds = ceil(
+            (
+                blocked_until - current_time
+            ).total_seconds()
+        )
+
+    # ======================================
+    # 7. RETURN INTERNAL IP BLOCK STATUS
+    # ======================================
+
+    return {
+        "ip_address": normalized_ip,
+        "is_blocked": is_blocked,
+        "is_indefinite": is_indefinite,
+        "failed_attempts": block["failed_attempts"],
+        "blocked_at": block["blocked_at"],
+        "blocked_until": blocked_until,
+        "remaining_seconds": remaining_seconds,
+        "block_reason": block["block_reason"],
+    }
+
+
+# ==========================================
+# ROLLING IP FAILURE COUNTING
+# ==========================================
+
+# ==========================================
+# ROLLING IP FAILURE COUNTING
+# ==========================================
+
+def count_recent_ip_failures(
+    connection: Connection,
+    ip_address: str,
+) -> int:
+
+    """
+    Count failed login attempts within the rolling
+    monitoring window.
+
+    Attempts occurring before or at the latest
+    authorized manual unblocking are excluded.
+
+    Historical records are preserved.
+
+    The caller must manage the database transaction.
+    """
+
+    # ======================================
+    # 1. ACQUIRE IP TRANSACTION LOCK
+    # ======================================
+
+    normalized_ip = acquire_ip_transaction_lock(
+        connection,
+        ip_address,
+    )
+
+    # ======================================
+    # 2. RETRIEVE CURRENT DATABASE TIME
+    # ======================================
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    window_start = current_time - timedelta(
+        minutes=IP_BLOCK_WINDOW_MINUTES
+    )
+
+    # ======================================
+    # 3. RETRIEVE LATEST UNBLOCK TIMESTAMP
+    # ======================================
+
+    unblocked_at = connection.execute(
+        text("""
+            SELECT unblocked_at
+            FROM public.ip_blocks
+            WHERE ip_address =
+                CAST(:ip_address AS inet)
+        """),
+        {
+            "ip_address": normalized_ip,
+        },
+    ).scalar_one_or_none()
+
+    # ======================================
+    # 4. COUNT ELIGIBLE FAILED ATTEMPTS
+    # ======================================
+
+    failed_attempts = connection.execute(
+        text("""
+            SELECT COUNT(*)
+            FROM public.login_attempts
+            WHERE ip_address =
+                CAST(:ip_address AS inet)
+            AND is_successful = FALSE
+            AND attempted_at >= :window_start
+            AND attempted_at <= :current_time
+            AND (
+                CAST(:unblocked_at AS timestamptz)
+                    IS NULL
+                OR attempted_at >
+                    CAST(:unblocked_at AS timestamptz)
+            )
+        """),
+        {
+            "ip_address": normalized_ip,
+            "window_start": window_start,
+            "current_time": current_time,
+            "unblocked_at": unblocked_at,
+        },
+    ).scalar_one()
+
+    return int(failed_attempts)
+
+
+# ==========================================
+# AUTOMATIC IP BLOCK ACTIVATION
+# ==========================================
+
+def evaluate_ip_block(
+    connection: Connection,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+
+    """
+    Evaluate recent failed login attempts and
+    automatically activate an IP block when the
+    configured threshold is reached.
+
+    The caller must manage the database transaction.
+
+    The IP transaction lock must be acquired before
+    recording the failed login attempt.
+
+    Existing active blocks are not extended.
+    """
+
+    # ======================================
+    # 1. NORMALIZE REQUEST METADATA
+    # ======================================
+
+    normalized_ip = acquire_ip_transaction_lock(
+        connection,
+        ip_address,
+    )
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    # ======================================
+    # 2. CHECK EXISTING IP BLOCK STATUS
+    # ======================================
+
+    current_status = get_ip_block_status(
+        connection,
+        normalized_ip,
+    )
+
+    # ======================================
+    # 3. COUNT RECENT FAILED ATTEMPTS
+    # ======================================
+
+    recent_failures = count_recent_ip_failures(
+        connection,
+        normalized_ip,
+    )
+
+    # Do not extend an existing active block.
+
+    if current_status["is_blocked"]:
+
+        return {
+            **current_status,
+            "recent_failed_attempts": recent_failures,
+            "block_triggered": False,
+        }
+
+    # ======================================
+    # 4. EVALUATE BLOCKING THRESHOLD
+    # ======================================
+
+    if recent_failures < IP_BLOCK_THRESHOLD:
+
+        return {
+            **current_status,
+            "recent_failed_attempts": recent_failures,
+            "block_triggered": False,
+        }
+
+    # ======================================
+    # 5. CALCULATE BLOCK EXPIRATION
+    # ======================================
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    blocked_until = current_time + timedelta(
+        minutes=IP_BLOCK_DURATION_MINUTES
+    )
+
+    block_reason = (
+        f"{recent_failures} failed login attempts "
+        f"within {IP_BLOCK_WINDOW_MINUTES} minutes."
+    )
+
+    # ======================================
+    # 6. INSERT OR UPDATE IP BLOCK RECORD
+    # ======================================
+
+    connection.execute(
+        text("""
+            INSERT INTO public.ip_blocks (
+                ip_address,
+                failed_attempts,
+                blocked_at,
+                blocked_until,
+                block_reason,
+                is_active,
+                unblocked_at
+            )
+            VALUES (
+                CAST(:ip_address AS inet),
+                :failed_attempts,
+                :blocked_at,
+                :blocked_until,
+                :block_reason,
+                TRUE,
+                NULL
+            )
+            ON CONFLICT (ip_address)
+            DO UPDATE SET
+                failed_attempts =
+                    EXCLUDED.failed_attempts,
+                blocked_at =
+                    EXCLUDED.blocked_at,
+                blocked_until =
+                    EXCLUDED.blocked_until,
+                block_reason =
+                    EXCLUDED.block_reason,
+                is_active = TRUE
+        """),
+        {
+            "ip_address": normalized_ip,
+            "failed_attempts": recent_failures,
+            "blocked_at": current_time,
+            "blocked_until": blocked_until,
+            "block_reason": block_reason,
+        },
+    )
+
+    # ======================================
+    # 7. RECORD IP BLOCK IN ACTIVITY LOG
+    # ======================================
+
+    connection.execute(
+        text("""
+            INSERT INTO public.activity_logs (
+                user_id,
+                event_type,
+                event_description,
+                event_status,
+                ip_address,
+                user_agent,
+                created_at
+            )
+            VALUES (
+                NULL,
+                :event_type,
+                :event_description,
+                :event_status,
+                CAST(:ip_address AS inet),
+                :user_agent,
+                clock_timestamp()
+            )
+        """),
+        {
+            "event_type": "IP_BLOCKED",
+            "event_description": (
+                f"IP address temporarily blocked "
+                f"after {recent_failures} failed "
+                f"login attempts within "
+                f"{IP_BLOCK_WINDOW_MINUTES} minutes. "
+                f"Block duration: "
+                f"{IP_BLOCK_DURATION_MINUTES} minutes."
+            ),
+            "event_status": "blocked",
+            "ip_address": normalized_ip,
+            "user_agent": safe_user_agent,
+        },
+    )
+
+    # ======================================
+    # 8. RETRIEVE UPDATED IP BLOCK STATUS
+    # ======================================
+
+    updated_status = get_ip_block_status(
+        connection,
+        normalized_ip,
+    )
+
+    return {
+        **updated_status,
+        "recent_failed_attempts": recent_failures,
+        "block_triggered": True,
+    }
+
+
+# ==========================================
+# AUTHORIZED IP UNBLOCKING
+# ==========================================
+
+def unblock_ip_address(
+    connection: Connection,
+    ip_address: str,
+    admin_user_id: str,
+    reason: str,
+    admin_ip_address: str,
+    user_agent: str | None = None,
+) -> bool:
+
+    """
+    Manually unblock an IP address on behalf of
+    an authenticated and authorized administrator.
+
+    The caller must verify the administrator's
+    session and CSRF token before calling this
+    function.
+
+    Administrator privileges are additionally
+    checked against the database.
+
+    The caller must manage the transaction.
+
+    Returns True if an active block was lifted.
+    Returns False if no active block exists.
+    """
+
+    # ======================================
+    # 1. VALIDATE INPUT
+    # ======================================
+
+    normalized_ip = normalize_ip_address(
+        ip_address
+    )
+
+    normalized_admin_ip = normalize_ip_address(
+        admin_ip_address
+    )
+
+    if not isinstance(reason, str):
+
+        raise ValueError(
+            "An unblocking reason is required."
+        )
+
+    safe_reason = reason.replace(
+        "\x00", ""
+    ).strip()
+
+    if not safe_reason:
+
+        raise ValueError(
+            "An unblocking reason is required."
+        )
+
+    if len(safe_reason) > 255:
+
+        raise ValueError(
+            "Unblocking reason must not exceed "
+            "255 characters."
+        )
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    # ======================================
+    # 2. ACQUIRE IP TRANSACTION LOCK
+    # ======================================
+
+    acquire_ip_transaction_lock(
+        connection,
+        normalized_ip,
+    )
+
+    # ======================================
+    # 3. VERIFY ADMINISTRATOR PRIVILEGES
+    # ======================================
+
+    administrator = connection.execute(
+        text("""
+            SELECT
+                id_number,
+                is_admin,
+                is_verified
+            FROM public.users
+            WHERE id_number = :admin_user_id
+            FOR UPDATE
+        """),
+        {
+            "admin_user_id": admin_user_id,
+        },
+    ).mappings().one_or_none()
+
+    if (
+        administrator is None
+        or not administrator["is_admin"]
+        or not administrator["is_verified"]
+    ):
+
+        raise PermissionError(
+            "Administrator authorization required."
+        )
+
+    # ======================================
+    # 4. CHECK CURRENT IP BLOCK STATUS
+    # ======================================
+
+    current_status = get_ip_block_status(
+        connection,
+        normalized_ip,
+    )
+
+    if not current_status["is_blocked"]:
+
+        return False
+
+    # ======================================
+    # 5. UPDATE IP BLOCK STATUS
+    # ======================================
+
+    connection.execute(
+        text("""
+            UPDATE public.ip_blocks
+            SET
+                is_active = FALSE,
+                unblocked_at = clock_timestamp()
+            WHERE ip_address =
+                CAST(:ip_address AS inet)
+        """),
+        {
+            "ip_address": normalized_ip,
+        },
+    )
+
+    # ======================================
+    # 6. RECORD ADMINISTRATIVE ACTION
+    # ======================================
+
+    connection.execute(
+        text("""
+            INSERT INTO public.activity_logs (
+                user_id,
+                event_type,
+                event_description,
+                event_status,
+                ip_address,
+                user_agent,
+                created_at
+            )
+            VALUES (
+                :admin_user_id,
+                :event_type,
+                :event_description,
+                :event_status,
+                CAST(:admin_ip_address AS inet),
+                :user_agent,
+                clock_timestamp()
+            )
+        """),
+        {
+            "admin_user_id": admin_user_id,
+            "event_type": "IP_UNBLOCKED",
+            "event_description": (
+                f"Administrator manually unblocked "
+                f"IP address {normalized_ip}. "
+                f"Reason: {safe_reason}"
+            ),
+            "event_status": "success",
+            "admin_ip_address": normalized_admin_ip,
+            "user_agent": safe_user_agent,
+        },
+    )
+
+    return True
