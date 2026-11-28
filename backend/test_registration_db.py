@@ -30,6 +30,11 @@ from test_schemas import VALID_DATA
 
 class TestRegistrationDatabase(unittest.TestCase):
 
+    @classmethod
+    def setUpClass(cls):
+
+        cls.addClassCleanup(database.engine.dispose)
+
     def setUp(self):
         self.registration = RegistrationSchema(
             **deepcopy(VALID_DATA)

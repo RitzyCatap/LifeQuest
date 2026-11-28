@@ -98,7 +98,7 @@ async def register(
 ):
     # Verify CAPTCHA before database operations
     captcha_valid = await verify_captcha(
-        registration.captcha_token
+        registration.captcha_token.get_secret_value()
     )
 
     if not captcha_valid:

@@ -34,6 +34,8 @@ class TestIPBlockingDB(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
 
+        cls.addClassCleanup(engine.dispose)
+
         cls.password_hash = hash_password(
             "LifeQuestTest123!"
         )

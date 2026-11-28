@@ -17,6 +17,11 @@ from database import (
 
 class TestFailedLoginDB(unittest.TestCase):
 
+    @classmethod
+    def setUpClass(cls):
+
+        cls.addClassCleanup(engine.dispose)
+
     def setUp(self):
 
         self.connection = engine.connect()

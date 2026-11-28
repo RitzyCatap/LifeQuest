@@ -101,6 +101,44 @@ class TestRegistrationAPI(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("123456", response.text)
 
+    async def test_captcha_token_passed_as_plain_string(self):
+
+        expected_token = self.data["captcha_token"]
+
+        async def validate_token(captcha_token):
+
+            self.assertIsInstance(
+                captcha_token,
+                str,
+            )
+
+            self.assertEqual(
+                captcha_token,
+                expected_token,
+            )
+
+            return bool(captcha_token.strip())
+
+        self.captcha_mock.side_effect = validate_token
+
+        response = await self.register()
+
+        self.assertEqual(
+            response.status_code,
+            201,
+        )
+
+        self.captcha_mock.assert_awaited_once_with(
+            expected_token
+        )
+
+        self.insert_mock.assert_called_once()
+
+        self.assertNotIn(
+            expected_token,
+            response.text,
+        )
+
     async def test_email_delivery_failure(self):
         self.email_mock.return_value = False
 

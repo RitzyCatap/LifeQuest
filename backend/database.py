@@ -829,8 +829,83 @@ def resend_registration_otp(
     return "sent", otp
 
 
+
+
 # ==========================================
-# SECURE LOGIN CREDENTIAL VERIFICATION
+# INTERNAL ACCOUNT PASSWORD VERIFICATION
+# ==========================================
+
+def _verify_account_password(
+    login: LoginSchema,
+    user,
+) -> tuple[str, str | None]:
+
+    """
+    Verify a password against an account retrieved
+    by the caller.
+
+    Account identifiers returned by this helper
+    are for internal security processing only.
+
+    This function does not create sessions,
+    modify counters, or manage transactions.
+    """
+
+    password = login.password.get_secret_value()
+
+    # ======================================
+    # 1. HANDLE NONEXISTENT ACCOUNT
+    # ======================================
+
+    if user is None:
+
+        verify_password(
+            password,
+            DUMMY_PASSWORD_HASH,
+        )
+
+        return "invalid_credentials", None
+
+    # ======================================
+    # 2. VERIFY ACCOUNT PASSWORD
+    # ======================================
+
+    password_valid = verify_password(
+        password,
+        user["password_hash"],
+    )
+
+    if not password_valid:
+
+        return (
+            "invalid_credentials",
+            user["id_number"],
+        )
+
+    # ======================================
+    # 3. CHECK EMAIL VERIFICATION
+    # ======================================
+
+    if not user["is_verified"]:
+
+        return (
+            "email_not_verified",
+            user["id_number"],
+        )
+
+    # ======================================
+    # 4. RETURN VERIFIED CREDENTIALS
+    # ======================================
+
+    return (
+        "credentials_verified",
+        user["id_number"],
+    )
+
+
+
+# ==========================================
+# LOGIN CREDENTIAL VERIFICATION
 # ==========================================
 
 def verify_login_credentials(
@@ -845,12 +920,12 @@ def verify_login_credentials(
         email_not_verified
         credentials_verified
 
+    Account identifiers are returned only
+    when credentials are successfully verified.
+
     Successful password verification does not
     create an authenticated session.
     """
-
-    username = login.username
-    password = login.password.get_secret_value()
 
     # ======================================
     # 1. RETRIEVE ACCOUNT
@@ -868,52 +943,28 @@ def verify_login_credentials(
                 WHERE LOWER(username) = LOWER(:username)
             """),
             {
-                "username": username,
+                "username": login.username,
             },
         ).mappings().one_or_none()
 
     # ======================================
-    # 2. HANDLE NONEXISTENT ACCOUNT
+    # 2. VERIFY ACCOUNT PASSWORD
     # ======================================
 
-    if user is None:
-
-        verify_password(
-            password,
-            DUMMY_PASSWORD_HASH,
-        )
-
-        return "invalid_credentials", None
-
-    # ======================================
-    # 3. VERIFY PASSWORD
-    # ======================================
-
-    password_valid = verify_password(
-        password,
-        user["password_hash"],
+    result, user_id = _verify_account_password(
+        login,
+        user,
     )
 
-    if not password_valid:
-
-        return "invalid_credentials", None
-
     # ======================================
-    # 4. CHECK EMAIL VERIFICATION STATUS
+    # 3. PRESERVE EXISTING RETURN BEHAVIOR
     # ======================================
 
-    if not user["is_verified"]:
+    if result != "credentials_verified":
 
-        return "email_not_verified", None
+        return result, None
 
-    # ======================================
-    # 5. CREDENTIALS VERIFIED
-    # ======================================
-
-    return (
-        "credentials_verified",
-        user["id_number"],
-    )
+    return result, user_id
 
 
 # ==========================================
@@ -2185,3 +2236,452 @@ def unblock_ip_address(
     )
 
     return True
+
+
+# ==========================================
+# COORDINATED LOGIN AUTHENTICATION
+# ==========================================
+
+def authenticate_login(
+    login: LoginSchema,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+
+    """
+    Coordinate password verification, account
+    lockouts, failed login tracking, and IP blocking
+    within a single database transaction.
+
+    Returned data is for internal processing only.
+
+    Successful password verification does not
+    complete authentication or create a session.
+    """
+
+    # ======================================
+    # 1. NORMALIZE REQUEST METADATA
+    # ======================================
+
+    normalized_ip = normalize_ip_address(
+        ip_address
+    )
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    # ======================================
+    # 2. START AUTHENTICATION TRANSACTION
+    # ======================================
+
+    with engine.begin() as connection:
+
+        # Always acquire the IP lock before
+        # acquiring account-level locks.
+
+        acquire_ip_transaction_lock(
+            connection,
+            normalized_ip,
+        )
+
+        # ==================================
+        # 3. CHECK IP BLOCK STATUS
+        # ==================================
+
+        ip_status = get_ip_block_status(
+            connection,
+            normalized_ip,
+        )
+
+        if ip_status["is_blocked"]:
+
+            return {
+                "result": "ip_blocked",
+                "user_id": None,
+                "show_forgot_password": False,
+                "remaining_seconds": (
+                    ip_status["remaining_seconds"]
+                ),
+            }
+
+        # ==================================
+        # 4. RETRIEVE AND LOCK ACCOUNT
+        # ==================================
+
+        user = connection.execute(
+            text("""
+                SELECT
+                    id_number,
+                    password_hash,
+                    is_verified,
+                    email
+                FROM public.users
+                WHERE LOWER(username) =
+                    LOWER(:username)
+                FOR UPDATE
+            """),
+            {
+                "username": login.username,
+            },
+        ).mappings().one_or_none()
+
+        account_status = None
+
+        lockout_notification = None
+
+        # ==================================
+        # 5. CHECK ACCOUNT LOCKOUT
+        # ==================================
+
+        if user is not None:
+
+            account_status = (
+                get_account_lockout_status(
+                    connection,
+                    user["id_number"],
+                )
+            )
+
+            if account_status["is_locked"]:
+
+                return {
+                    "result": "account_locked",
+                    "user_id": None,
+                    "show_forgot_password": True,
+                    "remaining_seconds": (
+                        account_status[
+                            "remaining_seconds"
+                        ]
+                    ),
+                }
+
+        # ==================================
+        # 6. VERIFY SUBMITTED PASSWORD
+        # ==================================
+
+        result, user_id = (
+            _verify_account_password(
+                login,
+                user,
+            )
+        )
+
+        # ==================================
+        # 7. HANDLE INVALID CREDENTIALS
+        # ==================================
+
+        if result == "invalid_credentials":
+
+            record_failed_login_attempt(
+                connection,
+                login.username,
+                normalized_ip,
+                user_id,
+                safe_user_agent,
+            )
+
+            show_forgot_password = False
+
+            # Update account-specific counters
+            # only when the account exists.
+
+            if user_id is not None:
+
+                account_status = (
+                    update_account_lockout(
+                        connection,
+                        user_id,
+                        normalized_ip,
+                        safe_user_agent,
+                    )
+                )
+
+                show_forgot_password = (
+                    account_status[
+                        "show_forgot_password"
+                    ]
+                )
+
+                # Prepare a security notification
+                # only for a newly triggered lockout.
+
+                if (
+                    account_status["lockout_triggered"]
+                    and user["is_verified"]
+                ):
+
+                    lockout_notification = {
+                        "user_id": user_id,
+                        "recipient_email": user["email"],
+                        "failed_attempts": (
+                            account_status[
+                                "failed_attempts"
+                            ]
+                        ),
+                        "lockout_tier": (
+                            account_status[
+                                "lockout_tier"
+                            ]
+                        ),
+                        "ip_address": normalized_ip,
+                    }
+
+            # Evaluate IP failures across
+            # existing and nonexistent accounts.
+
+            ip_status = evaluate_ip_block(
+                connection,
+                normalized_ip,
+                safe_user_agent,
+            )
+
+            # IP blocking takes priority over
+            # individual account lockouts.
+
+            if ip_status["is_blocked"]:
+
+                return {
+                    "result": "ip_blocked",
+                    "user_id": None,
+                    "show_forgot_password": False,
+                    "remaining_seconds": (
+                        ip_status[
+                            "remaining_seconds"
+                        ]
+                    ),
+                    "lockout_notification": (
+                        lockout_notification
+                    ),
+                }
+
+            # Check whether this failed attempt
+            # triggered an account lockout.
+
+            if (
+                account_status is not None
+                and account_status["is_locked"]
+            ):
+
+                return {
+                    "result": "account_locked",
+                    "user_id": None,
+                    "show_forgot_password": True,
+                    "remaining_seconds": (
+                        account_status[
+                            "remaining_seconds"
+                        ]
+                    ),
+                    "lockout_notification": (
+                        lockout_notification
+                    ),
+                }
+
+            return {
+                "result": "invalid_credentials",
+                "user_id": None,
+                "show_forgot_password": (
+                    show_forgot_password
+                ),
+                "remaining_seconds": 0,
+                "lockout_notification": (
+                    lockout_notification
+                ),
+            }
+
+        # ==================================
+        # 8. HANDLE UNVERIFIED EMAIL
+        # ==================================
+
+        if result == "email_not_verified":
+
+            return {
+                "result": "email_not_verified",
+                "user_id": None,
+                "show_forgot_password": False,
+                "remaining_seconds": 0,
+            }
+
+        # ==================================
+        # 9. HANDLE VERIFIED CREDENTIALS
+        # ==================================
+
+        if result == "credentials_verified":
+
+            return {
+                "result": "credentials_verified",
+                "user_id": user_id,
+                "show_forgot_password": False,
+                "remaining_seconds": 0,
+            }
+
+        # ==================================
+        # 10. REJECT UNEXPECTED RESULTS
+        # ==================================
+
+        raise RuntimeError(
+            "Unexpected credential verification result."
+        )
+
+
+# ==========================================
+# ACCOUNT LOCKOUT NOTIFICATION AUDIT LOGGING
+# ==========================================
+
+def record_lockout_notification_result(
+    user_id: str,
+    failed_attempts: int,
+    lockout_tier: int,
+    ip_address: str,
+    email_sent: bool,
+    user_agent: str | None = None,
+) -> None:
+
+    """
+    Record the outcome of an account lockout
+    security notification.
+
+    This function uses a separate database
+    transaction after the original account
+    lockout transaction has committed.
+
+    Never record email credentials, passwords,
+    OTPs, or raw SMTP exception details.
+    """
+
+    # ======================================
+    # 1. VALIDATE NOTIFICATION INFORMATION
+    # ======================================
+
+    if type(email_sent) is not bool:
+
+        raise ValueError(
+            "Invalid email delivery result."
+        )
+
+    if type(failed_attempts) is not int:
+
+        raise ValueError(
+            "Invalid failed attempts count."
+        )
+
+    if failed_attempts < LOCKOUT_FAILURE_THRESHOLD:
+
+        raise ValueError(
+            "Invalid failed attempts count."
+        )
+
+    if failed_attempts % LOCKOUT_FAILURE_THRESHOLD != 0:
+
+        raise ValueError(
+            "Invalid lockout threshold."
+        )
+
+    if type(lockout_tier) is not int:
+
+        raise ValueError(
+            "Invalid lockout tier."
+        )
+
+    if lockout_tier not in LOCKOUT_DURATIONS:
+
+        raise ValueError(
+            "Invalid lockout tier."
+        )
+
+    expected_tier = min(
+        failed_attempts // LOCKOUT_FAILURE_THRESHOLD,
+        max(LOCKOUT_DURATIONS),
+    )
+
+    if lockout_tier != expected_tier:
+
+        raise ValueError(
+            "Lockout tier does not match "
+            "the failed attempts count."
+        )
+
+    # ======================================
+    # 2. NORMALIZE REQUEST METADATA
+    # ======================================
+
+    normalized_ip = normalize_ip_address(
+        ip_address
+    )
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    # ======================================
+    # 3. PREPARE AUDIT EVENT
+    # ======================================
+
+    if email_sent:
+
+        event_type = "LOCKOUT_EMAIL_SENT"
+
+        event_status = "success"
+
+        event_description = (
+            "Account lockout security notification "
+            "accepted by the SMTP server. "
+            f"Tier {lockout_tier}; "
+            f"failed attempts: {failed_attempts}."
+        )
+
+    else:
+
+        event_type = "LOCKOUT_EMAIL_FAILED"
+
+        event_status = "failure"
+
+        event_description = (
+            "Account lockout security notification "
+            "delivery attempt failed. "
+            f"Tier {lockout_tier}; "
+            f"failed attempts: {failed_attempts}."
+        )
+
+    # ======================================
+    # 4. RECORD NOTIFICATION OUTCOME
+    # ======================================
+
+    with engine.begin() as connection:
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    user_agent,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    :event_type,
+                    :event_description,
+                    :event_status,
+                    CAST(:ip_address AS inet),
+                    :user_agent,
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": user_id,
+                "event_type": event_type,
+                "event_description": (
+                    event_description
+                ),
+                "event_status": event_status,
+                "ip_address": normalized_ip,
+                "user_agent": safe_user_agent,
+            },
+        )
