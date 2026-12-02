@@ -76,7 +76,7 @@ class TestLockoutNotificationDB(unittest.TestCase):
 
         patcher = patch(
             "database.engine.begin",
-            side_effect=self.test_transaction,
+            side_effect=self._test_transaction,
         )
 
         patcher.start()
@@ -90,7 +90,7 @@ class TestLockoutNotificationDB(unittest.TestCase):
             self.transaction.rollback()
 
     @contextmanager
-    def test_transaction(self):
+    def _test_transaction(self):
 
         with self.connection.begin_nested():
 

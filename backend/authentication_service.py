@@ -9,6 +9,7 @@ from database import (
 
 from email_service import (
     send_account_lockout_notification,
+    send_login_otp,
 )
 
 from schemas import LoginSchema
@@ -57,6 +58,11 @@ def process_login(
 
     notification = authentication_result.pop(
         "lockout_notification",
+        None,
+    )
+
+    login_otp_notification = authentication_result.pop(
+        "login_otp_notification",
         None,
     )
 
@@ -116,8 +122,24 @@ def process_login(
                 "notification outcome."
             )
 
+
     # ======================================
-    # 5. RETURN INTERNAL AUTHENTICATION RESULT
+    # 5. SEND LOGIN VERIFICATION OTP
+    # ======================================
+
+    if login_otp_notification is not None:
+
+        email_sent = send_login_otp(
+            recipient_email=(
+                login_otp_notification["recipient_email"]
+            ),
+            otp=login_otp_notification["otp"],
+        )
+
+        authentication_result["email_sent"] = email_sent
+
+    # ======================================
+    # 6. RETURN INTERNAL AUTHENTICATION RESULT
     # ======================================
 
     return authentication_result

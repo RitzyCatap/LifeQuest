@@ -16,7 +16,22 @@ from database import (
 )
 
 from schemas import LoginSchema
-from security import hash_password
+
+
+from datetime import timedelta
+
+from config import (
+    OTP_SECRET_KEY,
+    OTP_EXPIRY_MINUTES,
+    OTP_RESEND_COOLDOWN_SECONDS,
+    LOGIN_CHALLENGE_EXPIRY_MINUTES,
+)
+
+from security import (
+    hash_password,
+    hash_login_challenge_token,
+    verify_otp,
+)
 
 
 # ==========================================
@@ -79,7 +94,7 @@ class TestAuthenticationDB(unittest.TestCase):
 
         patcher = patch(
             "database.engine.begin",
-            side_effect=self.test_transaction,
+            side_effect=self._test_transaction,
         )
 
         patcher.start()
@@ -93,7 +108,7 @@ class TestAuthenticationDB(unittest.TestCase):
             self.transaction.rollback()
 
     @contextmanager
-    def test_transaction(self):
+    def _test_transaction(self):
 
         with self.connection.begin_nested():
 
@@ -317,7 +332,7 @@ class TestAuthenticationDB(unittest.TestCase):
 
         self.assertEqual(
             result["result"],
-            "credentials_verified",
+            "login_otp_required",
         )
 
         self.assertEqual(
@@ -368,7 +383,7 @@ class TestAuthenticationDB(unittest.TestCase):
 
         self.assertEqual(
             result["result"],
-            "credentials_verified",
+            "login_otp_required",
         )
 
     # 5. Password remains case-sensitive
@@ -694,7 +709,7 @@ class TestAuthenticationDB(unittest.TestCase):
 
         self.assertEqual(
             result["result"],
-            "credentials_verified",
+            "login_otp_required",
         )
 
     # ======================================
@@ -786,7 +801,7 @@ class TestAuthenticationDB(unittest.TestCase):
 
         self.assertEqual(
             result["result"],
-            "credentials_verified",
+            "login_otp_required",
         )
 
     # 23. IP blocking takes priority
@@ -959,7 +974,7 @@ class TestAuthenticationDB(unittest.TestCase):
 
         self.assertEqual(
             result["result"],
-            "credentials_verified",
+            "login_otp_required",
         )
 
         count = self.connection.execute(
@@ -987,7 +1002,7 @@ class TestAuthenticationDB(unittest.TestCase):
 
         self.assertEqual(
             result["result"],
-            "credentials_verified",
+            "login_otp_required",
         )
 
         self.assertEqual(
@@ -1025,6 +1040,313 @@ class TestAuthenticationDB(unittest.TestCase):
             self.password_hash,
             combined_output,
         )
+
+
+
+    # ======================================
+    # LOGIN CHALLENGE DATABASE TESTS
+    # ======================================
+
+    def get_login_otp_records(self):
+
+        return self.connection.execute(
+            text("""
+                SELECT *
+                FROM public.email_otps
+                WHERE user_id = :user_id
+                    AND purpose = 'login'
+                ORDER BY otp_id DESC
+            """),
+            {
+                "user_id": self.user_id,
+            },
+        ).mappings().all()
+
+    def create_test_login_challenge(self):
+
+        return self.login(
+            password=self.CORRECT_PASSWORD
+        )
+
+    # TEST 31
+
+    def test_login_challenge_record_created(self):
+
+        result = self.create_test_login_challenge()
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_required",
+        )
+
+        records = self.get_login_otp_records()
+
+        self.assertEqual(len(records), 1)
+
+        self.assertEqual(
+            records[0]["purpose"],
+            "login",
+        )
+
+        self.assertIsNone(records[0]["used_at"])
+
+    # TEST 32
+
+    def test_login_challenge_token_is_hashed(self):
+
+        result = self.create_test_login_challenge()
+
+        record = self.get_login_otp_records()[0]
+
+        token = result["challenge_token"]
+
+        self.assertEqual(
+            record["challenge_token_hash"],
+            hash_login_challenge_token(token),
+        )
+
+        self.assertNotEqual(
+            record["challenge_token_hash"],
+            token,
+        )
+
+    # TEST 33
+
+    def test_login_otp_is_hashed(self):
+
+        result = self.create_test_login_challenge()
+
+        otp = result["login_otp_notification"]["otp"]
+
+        record = self.get_login_otp_records()[0]
+
+        self.assertNotEqual(
+            record["otp_hash"],
+            otp,
+        )
+
+        self.assertTrue(
+            verify_otp(
+                otp,
+                record["otp_hash"],
+                OTP_SECRET_KEY,
+            )
+        )
+
+    # TEST 34
+
+    def test_login_otp_expiration(self):
+
+        self.create_test_login_challenge()
+
+        record = self.get_login_otp_records()[0]
+
+        self.assertEqual(
+            record["expires_at"] - record["created_at"],
+            timedelta(minutes=OTP_EXPIRY_MINUTES),
+        )
+
+    # TEST 35
+
+    def test_login_challenge_expiration(self):
+
+        self.create_test_login_challenge()
+
+        record = self.get_login_otp_records()[0]
+
+        self.assertEqual(
+            record["challenge_expires_at"]
+            - record["created_at"],
+            timedelta(
+                minutes=LOGIN_CHALLENGE_EXPIRY_MINUTES
+            ),
+        )
+
+    # TEST 36
+
+    def test_login_otp_initial_counters(self):
+
+        self.create_test_login_challenge()
+
+        record = self.get_login_otp_records()[0]
+
+        self.assertEqual(record["attempt_count"], 0)
+
+        self.assertEqual(record["resend_count"], 0)
+
+        self.assertIsNone(record["used_at"])
+
+    # TEST 37
+
+    def test_login_challenge_activity_logged(self):
+
+        self.create_test_login_challenge()
+
+        logs = self.get_activity_logs(
+            "LOGIN_CHALLENGE_CREATED"
+        )
+
+        self.assertEqual(len(logs), 1)
+
+    # TEST 38
+
+    def test_login_otp_cooldown(self):
+
+        self.create_test_login_challenge()
+
+        result = self.create_test_login_challenge()
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_cooldown",
+        )
+
+        self.assertGreater(
+            result["remaining_seconds"],
+            0,
+        )
+
+        self.assertLessEqual(
+            result["remaining_seconds"],
+            OTP_RESEND_COOLDOWN_SECONDS,
+        )
+
+        self.assertEqual(
+            len(self.get_login_otp_records()),
+            1,
+        )
+
+        self.assertNotIn(
+            "login_otp_notification",
+            result,
+        )
+
+    # TEST 39
+
+    def test_previous_login_challenge_invalidated(self):
+
+        first_result = self.create_test_login_challenge()
+
+        # Simulate elapsed cooldown without sleeping.
+
+        self.connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET last_sent_at =
+                    clock_timestamp()
+                    - make_interval(secs => :seconds)
+                WHERE user_id = :user_id
+                    AND purpose = 'login'
+            """),
+            {
+                "user_id": self.user_id,
+                "seconds": (
+                    OTP_RESEND_COOLDOWN_SECONDS + 1
+                ),
+            },
+        )
+
+        second_result = self.create_test_login_challenge()
+
+        self.assertEqual(
+            second_result["result"],
+            "login_otp_required",
+        )
+
+        self.assertNotEqual(
+            first_result["challenge_token"],
+            second_result["challenge_token"],
+        )
+
+        records = self.get_login_otp_records()
+
+        self.assertEqual(len(records), 2)
+
+        self.assertIsNone(records[0]["used_at"])
+
+        self.assertIsNotNone(records[1]["used_at"])
+
+    # TEST 40
+
+    def test_wrong_password_creates_no_challenge(self):
+
+        result = self.login(
+            password=self.WRONG_PASSWORD
+        )
+
+        self.assertEqual(
+            result["result"],
+            "invalid_credentials",
+        )
+
+        self.assertEqual(
+            len(self.get_login_otp_records()),
+            0,
+        )
+
+    # TEST 41
+
+    def test_login_challenge_transaction_rollback(self):
+
+        from database import _create_login_challenge
+
+        def create_then_fail(*args, **kwargs):
+
+            _create_login_challenge(*args, **kwargs)
+
+            raise RuntimeError(
+                "Simulated challenge transaction failure."
+            )
+
+        with patch(
+            "database._create_login_challenge",
+            side_effect=create_then_fail,
+        ):
+
+            with self.assertRaises(RuntimeError):
+
+                self.create_test_login_challenge()
+
+        self.assertEqual(
+            len(self.get_login_otp_records()),
+            0,
+        )
+
+        self.assertEqual(
+            len(
+                self.get_activity_logs(
+                    "LOGIN_CHALLENGE_CREATED"
+                )
+            ),
+            0,
+        )
+
+    # TEST 42
+
+    def test_login_secrets_not_stored_in_activity_logs(self):
+
+        result = self.create_test_login_challenge()
+
+        otp = result["login_otp_notification"]["otp"]
+
+        token = result["challenge_token"]
+
+        logs = self.get_activity_logs(
+            "LOGIN_CHALLENGE_CREATED"
+        )
+
+        for log in logs:
+
+            description = log["event_description"]
+
+            self.assertNotIn(otp, description)
+
+            self.assertNotIn(token, description)
+
+            self.assertNotIn(
+                self.CORRECT_PASSWORD,
+                description,
+            )
 
 
 # ==========================================

@@ -97,10 +97,33 @@ CREATE TABLE public.email_otps (
     resend_count smallint DEFAULT 0 NOT NULL,
     last_sent_at timestamp with time zone DEFAULT now() NOT NULL,
     used_at timestamp with time zone,
+    challenge_token_hash character varying(64),
+    challenge_expires_at timestamp with time zone,
+    challenge_ip_address inet,
     CONSTRAINT email_otps_attempt_count_check CHECK (((attempt_count >= 0) AND (attempt_count <= 3))),
     CONSTRAINT email_otps_check CHECK ((expires_at > created_at)),
     CONSTRAINT email_otps_purpose_check CHECK (((purpose)::text = ANY ((ARRAY['registration'::character varying, 'password_reset'::character varying, 'login'::character varying])::text[]))),
-    CONSTRAINT email_otps_resend_count_check CHECK (((resend_count >= 0) AND (resend_count <= 3)))
+    CONSTRAINT email_otps_resend_count_check CHECK (((resend_count >= 0) AND (resend_count <= 3))),
+
+    CONSTRAINT email_otps_login_challenge_check CHECK (
+        (
+            purpose = 'login'
+            AND user_id IS NOT NULL
+            AND challenge_token_hash IS NOT NULL
+            AND challenge_token_hash ~ '^[0-9a-f]{64}$'
+            AND challenge_expires_at IS NOT NULL
+            AND challenge_ip_address IS NOT NULL
+            AND challenge_expires_at > created_at
+            AND expires_at <= challenge_expires_at
+        )
+        OR
+        (
+            purpose <> 'login'
+            AND challenge_token_hash IS NULL
+            AND challenge_expires_at IS NULL
+            AND challenge_ip_address IS NULL
+        )
+    )
 );
 
 
@@ -815,3 +838,51 @@ ON public.users (LOWER(email));
 
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_unique
 ON public.users (LOWER(username));
+
+
+-- ==========================================
+-- SECURE LOGIN CHALLENGE INDEXES
+-- Migration 003
+-- ==========================================
+
+CREATE UNIQUE INDEX email_otps_active_challenge_unique
+ON public.email_otps (
+    challenge_token_hash
+)
+WHERE purpose = 'login'
+    AND used_at IS NULL;
+
+
+CREATE UNIQUE INDEX email_otps_pending_login_unique
+ON public.email_otps (
+    user_id
+)
+WHERE purpose = 'login'
+    AND used_at IS NULL;
+
+
+CREATE INDEX idx_email_otps_login_history
+ON public.email_otps (
+    user_id,
+    created_at DESC
+)
+WHERE purpose = 'login';
+
+
+-- ==========================================
+-- LOGIN CHALLENGE COLUMN DOCUMENTATION
+-- ==========================================
+
+COMMENT ON COLUMN
+    public.email_otps.challenge_token_hash
+IS 'SHA-256 hash of the pending login challenge token.';
+
+
+COMMENT ON COLUMN
+    public.email_otps.challenge_expires_at
+IS 'Absolute expiration of the login challenge, preserved across OTP resends.';
+
+
+COMMENT ON COLUMN
+    public.email_otps.challenge_ip_address
+IS 'Normalized source IP address associated with the login challenge.';

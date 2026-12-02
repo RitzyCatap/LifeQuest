@@ -90,6 +90,20 @@ class TestAuthenticationService(unittest.TestCase):
 
         self.mock_email.return_value = True
 
+                # Mock login OTP email delivery.
+
+        login_otp_patcher = patch(
+            "authentication_service.send_login_otp"
+        )
+
+        self.mock_login_otp = (
+            login_otp_patcher.start()
+        )
+
+        self.addCleanup(login_otp_patcher.stop)
+
+        self.mock_login_otp.return_value = True
+
     # ======================================
     # TEST HELPERS
     # ======================================
@@ -126,6 +140,8 @@ class TestAuthenticationService(unittest.TestCase):
         self.mock_email.assert_not_called()
 
         self.mock_record.assert_not_called()
+
+        self.mock_login_otp.assert_not_called()
 
     # ======================================
     # NORMAL AUTHENTICATION BEHAVIOR
@@ -165,20 +181,28 @@ class TestAuthenticationService(unittest.TestCase):
 
     # TEST 03
 
-    def test_verified_credentials_without_notification(
+
+    def test_verified_credentials_requires_login_otp(
         self,
     ):
 
         self.set_result_without_notification(
-            "credentials_verified",
+            "login_otp_required",
             user_id=self.user_id,
+            challenge_token="A" * 43,
+            otp_expires_in_seconds=300,
+            challenge_expires_in_seconds=600,
+            login_otp_notification={
+                "recipient_email": self.recipient_email,
+                "otp": "123456",
+            },
         )
 
         result = self.execute_login()
 
         self.assertEqual(
             result["result"],
-            "credentials_verified",
+            "login_otp_required",
         )
 
         self.assertEqual(
@@ -186,7 +210,16 @@ class TestAuthenticationService(unittest.TestCase):
             self.user_id,
         )
 
-        self.assert_no_notification()
+        self.assertTrue(result["email_sent"])
+
+        self.mock_login_otp.assert_called_once_with(
+            recipient_email=self.recipient_email,
+            otp="123456",
+        )
+
+        self.mock_email.assert_not_called()
+
+        self.mock_record.assert_not_called()
 
     # TEST 04
 
@@ -666,6 +699,220 @@ class TestAuthenticationService(unittest.TestCase):
         self.assertNotIn(
             self.login.password.get_secret_value(),
             str(arguments),
+        )
+
+
+
+    # ======================================
+    # LOGIN OTP EMAIL DELIVERY TESTS
+    # ======================================
+
+    def prepare_login_otp_result(self):
+
+        self.set_result_without_notification(
+            "login_otp_required",
+            user_id=self.user_id,
+            challenge_token="A" * 43,
+            otp_expires_in_seconds=300,
+            challenge_expires_in_seconds=600,
+            login_otp_notification={
+                "recipient_email": self.recipient_email,
+                "otp": "123456",
+            },
+        )
+
+    # TEST 26
+
+    def test_login_otp_email_sent_successfully(self):
+
+        self.prepare_login_otp_result()
+
+        result = self.execute_login()
+
+        self.assertTrue(result["email_sent"])
+
+        self.mock_login_otp.assert_called_once_with(
+            recipient_email=self.recipient_email,
+            otp="123456",
+        )
+
+    # TEST 27
+
+    def test_login_otp_email_failure(self):
+
+        self.prepare_login_otp_result()
+
+        self.mock_login_otp.return_value = False
+
+        result = self.execute_login()
+
+        self.assertFalse(result["email_sent"])
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_required",
+        )
+
+    # TEST 28
+
+    def test_login_otp_payload_removed(self):
+
+        self.prepare_login_otp_result()
+
+        result = self.execute_login()
+
+        self.assertNotIn(
+            "login_otp_notification",
+            result,
+        )
+
+    # TEST 29
+
+    def test_plaintext_login_otp_not_exposed(self):
+
+        self.prepare_login_otp_result()
+
+        result = self.execute_login()
+
+        self.assertNotIn(
+            "123456",
+            repr(result),
+        )
+
+    # TEST 30
+
+    def test_login_otp_recipient_not_exposed(self):
+
+        self.prepare_login_otp_result()
+
+        result = self.execute_login()
+
+        self.assertNotIn(
+            self.recipient_email,
+            repr(result),
+        )
+
+    # TEST 31
+
+    def test_login_challenge_token_preserved(self):
+
+        self.prepare_login_otp_result()
+
+        result = self.execute_login()
+
+        self.assertEqual(
+            result["challenge_token"],
+            "A" * 43,
+        )
+
+    # TEST 32
+
+    def test_login_otp_expiration_preserved(self):
+
+        self.prepare_login_otp_result()
+
+        result = self.execute_login()
+
+        self.assertEqual(
+            result["otp_expires_in_seconds"],
+            300,
+        )
+
+        self.assertEqual(
+            result["challenge_expires_in_seconds"],
+            600,
+        )
+
+    # TEST 33
+
+    def test_login_otp_cooldown_prevents_email(self):
+
+        self.set_result_without_notification(
+            "login_otp_cooldown",
+            remaining_seconds=45,
+        )
+
+        result = self.execute_login()
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_cooldown",
+        )
+
+        self.assertEqual(
+            result["remaining_seconds"],
+            45,
+        )
+
+        self.assert_no_notification()
+
+    # TEST 34
+
+    def test_login_otp_delivery_execution_order(self):
+
+        self.prepare_login_otp_result()
+
+        coordinator = Mock()
+
+        coordinator.attach_mock(
+            self.mock_authenticate,
+            "authenticate",
+        )
+
+        coordinator.attach_mock(
+            self.mock_login_otp,
+            "send_login_otp",
+        )
+
+        self.execute_login()
+
+        execution_order = [
+            item[0]
+            for item in coordinator.mock_calls
+        ]
+
+        self.assertEqual(
+            execution_order,
+            [
+                "authenticate",
+                "send_login_otp",
+            ],
+        )
+
+    # TEST 35
+
+    def test_login_otp_does_not_create_session(self):
+
+        self.prepare_login_otp_result()
+
+        result = self.execute_login()
+
+        self.assertNotIn("session_token", result)
+
+        self.assertNotIn("csrf_token", result)
+
+        self.assertNotIn("access_token", result)
+
+    # TEST 36
+
+    def test_login_otp_failure_does_not_expose_code(self):
+
+        self.prepare_login_otp_result()
+
+        self.mock_login_otp.return_value = False
+
+        result = self.execute_login()
+
+        self.assertNotIn(
+            "login_otp_notification",
+            result,
+        )
+
+        self.assertNotIn("123456", repr(result))
+
+        self.assertNotIn(
+            self.recipient_email,
+            repr(result),
         )
 
 

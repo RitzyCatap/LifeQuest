@@ -26,6 +26,7 @@ from config import (
     IP_BLOCK_THRESHOLD,
     IP_BLOCK_WINDOW_MINUTES,
     IP_BLOCK_DURATION_MINUTES,
+    LOGIN_CHALLENGE_EXPIRY_MINUTES,
 )
 
 from security import (
@@ -36,6 +37,8 @@ from security import (
     generate_otp,
     hash_otp,
     verify_otp,
+    generate_login_challenge_token,
+    hash_login_challenge_token,
 )
 
 # Load configuration from backend/.env
@@ -2238,6 +2241,229 @@ def unblock_ip_address(
     return True
 
 
+
+# ==========================================
+# SECURE LOGIN CHALLENGE CREATION
+# ==========================================
+
+def _create_login_challenge(
+    connection: Connection,
+    user_id: str,
+    recipient_email: str,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+
+    """
+    Create a pending login challenge after
+    successful password verification.
+
+    The caller must already hold the IP and
+    account locks within the authentication
+    transaction.
+
+    Never create an authenticated session here.
+    """
+
+    # ======================================
+    # 1. GENERATE SECURE TOKEN AND OTP
+    # ======================================
+
+    challenge_token = generate_login_challenge_token()
+
+    challenge_token_hash = hash_login_challenge_token(
+        challenge_token
+    )
+
+    otp = generate_otp()
+
+    otp_hash = hash_otp(
+        otp,
+        OTP_SECRET_KEY,
+    )
+
+    # ======================================
+    # 2. ESTABLISH EXPIRATION TIMESTAMPS
+    # ======================================
+
+    created_at = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    # Prevent repeated login OTP requests
+    # within the configured cooldown period.
+
+    latest_login_otp = connection.execute(
+        text("""
+            SELECT last_sent_at
+            FROM public.email_otps
+            WHERE user_id = :user_id
+                AND purpose = 'login'
+            ORDER BY last_sent_at DESC, otp_id DESC
+            LIMIT 1
+        """),
+        {
+            "user_id": user_id,
+        },
+    ).mappings().one_or_none()
+
+    if latest_login_otp is not None:
+
+        elapsed_seconds = (
+            created_at - latest_login_otp["last_sent_at"]
+        ).total_seconds()
+
+        remaining_seconds = ceil(
+            OTP_RESEND_COOLDOWN_SECONDS - elapsed_seconds
+        )
+
+        if remaining_seconds > 0:
+
+            return {
+                "result": "login_otp_cooldown",
+                "remaining_seconds": remaining_seconds,
+            }
+
+    otp_expires_at = created_at + timedelta(
+        minutes=OTP_EXPIRY_MINUTES
+    )
+
+    challenge_expires_at = created_at + timedelta(
+        minutes=LOGIN_CHALLENGE_EXPIRY_MINUTES
+    )
+
+    # ======================================
+    # 3. INVALIDATE PREVIOUS LOGIN CHALLENGES
+    # ======================================
+
+    connection.execute(
+        text("""
+            UPDATE public.email_otps
+
+            SET used_at = :created_at
+
+            WHERE user_id = :user_id
+                AND purpose = 'login'
+                AND used_at IS NULL
+        """),
+        {
+            "user_id": user_id,
+            "created_at": created_at,
+        },
+    )
+
+    # ======================================
+    # 4. STORE THE NEW LOGIN CHALLENGE
+    # ======================================
+
+    connection.execute(
+        text("""
+            INSERT INTO public.email_otps (
+                user_id,
+                email,
+                purpose,
+                otp_hash,
+                created_at,
+                expires_at,
+                attempt_count,
+                resend_count,
+                last_sent_at,
+                used_at,
+                challenge_token_hash,
+                challenge_expires_at,
+                challenge_ip_address
+            )
+            VALUES (
+                :user_id,
+                :email,
+                'login',
+                :otp_hash,
+                :created_at,
+                :expires_at,
+                0,
+                0,
+                :created_at,
+                NULL,
+                :challenge_token_hash,
+                :challenge_expires_at,
+                CAST(:ip_address AS inet)
+            )
+        """),
+        {
+            "user_id": user_id,
+            "email": recipient_email,
+            "otp_hash": otp_hash,
+            "created_at": created_at,
+            "expires_at": otp_expires_at,
+            "challenge_token_hash": (
+                challenge_token_hash
+            ),
+            "challenge_expires_at": (
+                challenge_expires_at
+            ),
+            "ip_address": ip_address,
+        },
+    )
+
+    # ======================================
+    # 5. RECORD CHALLENGE CREATION
+    # ======================================
+
+    connection.execute(
+        text("""
+            INSERT INTO public.activity_logs (
+                user_id,
+                event_type,
+                event_description,
+                event_status,
+                ip_address,
+                user_agent,
+                created_at
+            )
+            VALUES (
+                :user_id,
+                'LOGIN_CHALLENGE_CREATED',
+                :event_description,
+                'success',
+                CAST(:ip_address AS inet),
+                :user_agent,
+                clock_timestamp()
+            )
+        """),
+        {
+            "user_id": user_id,
+            "event_description": (
+                "Password verified. Pending login "
+                "challenge created for email OTP "
+                "verification."
+            ),
+            "ip_address": ip_address,
+            "user_agent": user_agent,
+        },
+    )
+
+    # ======================================
+    # 6. RETURN INTERNAL CHALLENGE DATA
+    # ======================================
+
+    return {
+        "challenge_token": challenge_token,
+        "otp_expires_in_seconds": (
+            OTP_EXPIRY_MINUTES * 60
+        ),
+        "challenge_expires_in_seconds": (
+            LOGIN_CHALLENGE_EXPIRY_MINUTES * 60
+        ),
+        "login_otp_notification": {
+            "recipient_email": recipient_email,
+            "otp": otp,
+        },
+    }
+
+
+
+
+
 # ==========================================
 # COORDINATED LOGIN AUTHENTICATION
 # ==========================================
@@ -2508,14 +2734,36 @@ def authenticate_login(
         # 9. HANDLE VERIFIED CREDENTIALS
         # ==================================
 
+
         if result == "credentials_verified":
 
+            challenge = _create_login_challenge(
+                connection=connection,
+                user_id=user_id,
+                recipient_email=user["email"],
+                ip_address=normalized_ip,
+                user_agent=safe_user_agent,
+            )
+
+            if challenge.get("result") == "login_otp_cooldown":
+
+                return {
+                    "result": "login_otp_cooldown",
+                    "user_id": None,
+                    "show_forgot_password": False,
+                    "remaining_seconds": (
+                        challenge["remaining_seconds"]
+                    ),
+                }
+
             return {
-                "result": "credentials_verified",
+                "result": "login_otp_required",
                 "user_id": user_id,
                 "show_forgot_password": False,
                 "remaining_seconds": 0,
+                **challenge,
             }
+
 
         # ==================================
         # 10. REJECT UNEXPECTED RESULTS

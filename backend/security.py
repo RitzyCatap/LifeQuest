@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import secrets
 import base64
+import re
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -14,6 +15,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 PBKDF2_ITERATIONS = 600_000
 SALT_LENGTH = 16
 HASH_LENGTH = 32
+
+LOGIN_CHALLENGE_TOKEN_BYTES = 32
+LOGIN_CHALLENGE_TOKEN_LENGTH = 43
+LOGIN_CHALLENGE_HASH_LENGTH = 64
 
 
 # ==========================================
@@ -201,3 +206,83 @@ def verify_otp(
         computed_hash,
         stored_hash
     )
+
+
+
+# ==========================================
+# SECURE LOGIN CHALLENGE TOKENS
+# ==========================================
+
+def generate_login_challenge_token() -> str:
+    """
+    Generate a cryptographically secure login
+    challenge token containing 256 bits of randomness.
+    """
+
+    return secrets.token_urlsafe(
+        LOGIN_CHALLENGE_TOKEN_BYTES
+    )
+
+
+def hash_login_challenge_token(token: str) -> str:
+    """
+    Validate and hash a login challenge token
+    before storing it in the database.
+    """
+
+    if not isinstance(token, str):
+        raise ValueError(
+            "Invalid login challenge token."
+        )
+
+    if len(token) != LOGIN_CHALLENGE_TOKEN_LENGTH:
+        raise ValueError(
+            "Invalid login challenge token."
+        )
+
+    if re.fullmatch(
+        r"[A-Za-z0-9_-]{43}",
+        token
+    ) is None:
+        raise ValueError(
+            "Invalid login challenge token."
+        )
+
+    return hashlib.sha256(
+        token.encode("ascii")
+    ).hexdigest()
+
+
+def verify_login_challenge_token(
+    token: str,
+    stored_hash: str
+) -> bool:
+    """
+    Verify a login challenge token using
+    constant-time hash comparison.
+    """
+
+    if not isinstance(stored_hash, str):
+        return False
+
+    if len(stored_hash) != LOGIN_CHALLENGE_HASH_LENGTH:
+        return False
+
+    if re.fullmatch(
+        r"[0-9a-f]{64}",
+        stored_hash
+    ) is None:
+        return False
+
+    try:
+        computed_hash = hash_login_challenge_token(
+            token
+        )
+
+        return hmac.compare_digest(
+            computed_hash,
+            stored_hash
+        )
+
+    except (ValueError, TypeError):
+        return False
