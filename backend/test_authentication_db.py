@@ -16,11 +16,13 @@ from database import (
     complete_login,
     validate_session,
     logout_session,
+    resend_login_otp,
 )
 
 from schemas import (
     LoginSchema,
     LoginOTPVerificationSchema,
+    LoginOTPResendSchema,
 )
 
 from datetime import timedelta
@@ -32,6 +34,7 @@ from config import (
     LOGIN_CHALLENGE_EXPIRY_MINUTES,
     SESSION_IDLE_TIMEOUT_MINUTES,
     OTP_MAX_ATTEMPTS,
+    OTP_MAX_RESENDS,
 )
 
 from security import (
@@ -1882,6 +1885,433 @@ class TestAuthenticationDB(unittest.TestCase):
             0,
         )
 
+
+
+    # ======================================
+    # LOGIN OTP BYPASS AND RESEND PROTECTION
+    # ======================================
+
+    def _elapse_login_otp_cooldown(self):
+
+        self.connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET last_sent_at =
+                    clock_timestamp()
+                    - make_interval(secs => :seconds)
+                WHERE user_id = :user_id
+                    AND purpose = 'login'
+                    AND used_at IS NULL
+            """),
+            {
+                "user_id": self.user_id,
+                "seconds": OTP_RESEND_COOLDOWN_SECONDS + 1,
+            },
+        )
+
+    def _set_login_otp_counters(
+        self,
+        attempts=0,
+        resends=0,
+    ):
+
+        self.connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET attempt_count = :attempts,
+                    resend_count = :resends
+                WHERE user_id = :user_id
+                    AND purpose = 'login'
+                    AND used_at IS NULL
+            """),
+            {
+                "user_id": self.user_id,
+                "attempts": attempts,
+                "resends": resends,
+            },
+        )
+
+    def _request_login_otp_resend(
+        self,
+        challenge_token,
+        ip_address=None,
+    ):
+
+        verification = LoginOTPResendSchema(
+            challenge_token=challenge_token
+        )
+
+        return resend_login_otp(
+            verification,
+            ip_address or self.ip_address,
+            self.user_agent,
+        )
+
+    # TEST 63
+
+    def test_replacement_preserves_attempt_count(self):
+
+        self.create_test_login_challenge()
+
+        self._set_login_otp_counters(
+            attempts=OTP_MAX_ATTEMPTS - 1
+        )
+
+        self._elapse_login_otp_cooldown()
+
+        result = self.create_test_login_challenge()
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_required",
+        )
+
+        records = self.get_login_otp_records()
+
+        self.assertEqual(
+            records[0]["attempt_count"],
+            OTP_MAX_ATTEMPTS - 1,
+        )
+
+        self.assertEqual(
+            records[0]["resend_count"],
+            1,
+        )
+
+    # TEST 64
+
+    def test_replacement_blocked_after_max_attempts(self):
+
+        self.create_test_login_challenge()
+
+        self._set_login_otp_counters(
+            attempts=OTP_MAX_ATTEMPTS
+        )
+
+        self._elapse_login_otp_cooldown()
+
+        result = self.create_test_login_challenge()
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_cooldown",
+        )
+
+        self.assertGreater(
+            result["remaining_seconds"],
+            0,
+        )
+
+        self.assertEqual(
+            len(self.get_login_otp_records()),
+            1,
+        )
+
+        self.assertNotIn(
+            "login_otp_notification",
+            result,
+        )
+
+    # TEST 65
+
+    def test_replacement_preserves_resend_count(self):
+
+        self.create_test_login_challenge()
+
+        self._set_login_otp_counters(
+            resends=OTP_MAX_RESENDS - 1
+        )
+
+        self._elapse_login_otp_cooldown()
+
+        result = self.create_test_login_challenge()
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_required",
+        )
+
+        record = self.get_login_otp_records()[0]
+
+        self.assertEqual(
+            record["resend_count"],
+            OTP_MAX_RESENDS,
+        )
+
+    # TEST 66
+
+    def test_replacement_blocked_after_max_resends(self):
+
+        self.create_test_login_challenge()
+
+        self._set_login_otp_counters(
+            resends=OTP_MAX_RESENDS
+        )
+
+        self._elapse_login_otp_cooldown()
+
+        result = self.create_test_login_challenge()
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_cooldown",
+        )
+
+        self.assertEqual(
+            len(self.get_login_otp_records()),
+            1,
+        )
+
+    # TEST 67
+
+    def test_replacement_preserves_absolute_expiration(self):
+
+        self.create_test_login_challenge()
+
+        original = self.get_login_otp_records()[0]
+
+        self._elapse_login_otp_cooldown()
+
+        result = self.create_test_login_challenge()
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_required",
+        )
+
+        replacement = self.get_login_otp_records()[0]
+
+        self.assertEqual(
+            replacement["challenge_expires_at"],
+            original["challenge_expires_at"],
+        )
+
+        self.assertLessEqual(
+            replacement["expires_at"],
+            original["challenge_expires_at"],
+        )
+
+    # TEST 68
+
+    def test_expired_challenge_allows_fresh_login(self):
+
+        self.create_test_login_challenge()
+
+        self._set_login_otp_counters(
+            attempts=OTP_MAX_ATTEMPTS,
+            resends=OTP_MAX_RESENDS,
+        )
+
+        self.connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET created_at =
+                        clock_timestamp()
+                        - INTERVAL '20 minutes',
+                    expires_at =
+                        clock_timestamp()
+                        - INTERVAL '15 minutes',
+                    challenge_expires_at =
+                        clock_timestamp()
+                        - INTERVAL '10 minutes',
+                    last_sent_at =
+                        clock_timestamp()
+                        - INTERVAL '20 minutes'
+                WHERE user_id = :user_id
+                    AND purpose = 'login'
+                    AND used_at IS NULL
+            """),
+            {"user_id": self.user_id},
+        )
+
+        result = self.create_test_login_challenge()
+
+        self.assertEqual(
+            result["result"],
+            "login_otp_required",
+        )
+
+        record = self.get_login_otp_records()[0]
+
+        self.assertEqual(record["attempt_count"], 0)
+
+        self.assertEqual(record["resend_count"], 0)
+
+    # TEST 69
+
+    def test_login_resend_preserves_security_limits(self):
+
+        challenge = self.create_test_login_challenge()
+
+        original = self.get_login_otp_records()[0]
+
+        self._set_login_otp_counters(attempts=1)
+
+        self._elapse_login_otp_cooldown()
+
+        self._request_login_otp_resend(
+            challenge["challenge_token"]
+        )
+
+        records = self.get_login_otp_records()
+
+        active = [
+            record for record in records
+            if record["used_at"] is None
+        ]
+
+        self.assertEqual(len(active), 1)
+
+        replacement = active[0]
+
+        self.assertEqual(
+            replacement["attempt_count"],
+            1,
+        )
+
+        self.assertEqual(
+            replacement["resend_count"],
+            1,
+        )
+
+        self.assertEqual(
+            replacement["challenge_expires_at"],
+            original["challenge_expires_at"],
+        )
+
+        self.assertEqual(
+            replacement["challenge_token_hash"],
+            original["challenge_token_hash"],
+        )
+
+    # TEST 70
+
+    def test_login_resend_cooldown_enforced(self):
+
+        challenge = self.create_test_login_challenge()
+
+        self._request_login_otp_resend(
+            challenge["challenge_token"]
+        )
+
+        records = self.get_login_otp_records()
+
+        self.assertEqual(len(records), 1)
+
+        self.assertEqual(
+            records[0]["resend_count"],
+            0,
+        )
+
+    # TEST 71
+
+    def test_login_resend_maximum_enforced(self):
+
+        challenge = self.create_test_login_challenge()
+
+        self._set_login_otp_counters(
+            resends=OTP_MAX_RESENDS
+        )
+
+        self._elapse_login_otp_cooldown()
+
+        result = self._request_login_otp_resend(
+            challenge["challenge_token"]
+        )
+
+        self.assertEqual(
+            result["result"],
+            "resend_limit_reached",
+        )
+
+        self.assertEqual(
+            len(self.get_login_otp_records()),
+            1,
+        )
+
+    # TEST 72
+
+    def test_login_resend_blocked_after_max_attempts(self):
+
+        challenge = self.create_test_login_challenge()
+
+        self._set_login_otp_counters(
+            attempts=OTP_MAX_ATTEMPTS
+        )
+
+        self._elapse_login_otp_cooldown()
+
+        result = self._request_login_otp_resend(
+            challenge["challenge_token"]
+        )
+
+        self.assertEqual(
+            result["result"],
+            "attempts_exceeded",
+        )
+
+        self.assertEqual(
+            len(self.get_login_otp_records()),
+            1,
+        )
+
+    # TEST 73
+
+    def test_login_resend_rejects_different_ip(self):
+
+        challenge = self.create_test_login_challenge()
+
+        self._elapse_login_otp_cooldown()
+
+        self._request_login_otp_resend(
+            challenge["challenge_token"],
+            ip_address=self.other_ip,
+        )
+
+        records = self.get_login_otp_records()
+
+        self.assertEqual(len(records), 1)
+
+        self.assertEqual(
+            records[0]["resend_count"],
+            0,
+        )
+
+    # TEST 74
+
+    def test_replaced_challenge_cannot_complete_login(self):
+
+        first = self.create_test_login_challenge()
+
+        self._elapse_login_otp_cooldown()
+
+        second = self.create_test_login_challenge()
+
+        self.assertEqual(
+            second["result"],
+            "login_otp_required",
+        )
+
+        verification = LoginOTPVerificationSchema(
+            challenge_token=first["challenge_token"],
+            otp=first["login_otp_notification"]["otp"],
+        )
+
+        result = complete_login(
+            verification,
+            self.ip_address,
+            self.user_agent,
+        )
+
+        self.assertNotEqual(
+            result["result"],
+            "login_success",
+        )
+
+        self.assertNotIn(
+            "session_token",
+            result,
+        )
 
 
 # ==========================================

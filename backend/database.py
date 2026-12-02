@@ -15,6 +15,7 @@ from schemas import (
     RegistrationSchema,
     LoginSchema,
     LoginOTPVerificationSchema,
+    LoginOTPResendSchema,
 )
 
 from config import (
@@ -2305,7 +2306,12 @@ def _create_login_challenge(
 
     latest_login_otp = connection.execute(
         text("""
-            SELECT last_sent_at
+            SELECT
+                last_sent_at,
+                attempt_count,
+                resend_count,
+                challenge_expires_at,
+                used_at
             FROM public.email_otps
             WHERE user_id = :user_id
                 AND purpose = 'login'
@@ -2317,7 +2323,53 @@ def _create_login_challenge(
         },
     ).mappings().one_or_none()
 
+
+    initial_attempt_count = 0
+    initial_resend_count = 0
+    existing_challenge_expiry = None
+
     if latest_login_otp is not None:
+
+        # Preserve security limits while an existing
+        # pending login challenge remains active.
+
+        if (
+            latest_login_otp["used_at"] is None
+            and latest_login_otp["challenge_expires_at"]
+            > created_at
+        ):
+
+            existing_challenge_expiry = (
+                latest_login_otp["challenge_expires_at"]
+            )
+
+            initial_attempt_count = (
+                latest_login_otp["attempt_count"]
+            )
+
+            initial_resend_count = (
+                latest_login_otp["resend_count"]
+            )
+
+            if (
+                initial_attempt_count >= OTP_MAX_ATTEMPTS
+                or initial_resend_count >= OTP_MAX_RESENDS
+            ):
+
+                return {
+                    "result": "login_otp_cooldown",
+                    "remaining_seconds": max(
+                        1,
+                        ceil(
+                            (
+                                existing_challenge_expiry
+                                - created_at
+                            ).total_seconds()
+                        ),
+                    ),
+                }
+
+        # Enforce the normal OTP request cooldown.
 
         elapsed_seconds = (
             created_at - latest_login_otp["last_sent_at"]
@@ -2334,12 +2386,25 @@ def _create_login_challenge(
                 "remaining_seconds": remaining_seconds,
             }
 
-    otp_expires_at = created_at + timedelta(
-        minutes=OTP_EXPIRY_MINUTES
+    # Count replacement challenges as OTP resends.
+
+    if existing_challenge_expiry is not None:
+        initial_resend_count += 1
+
+
+    challenge_expires_at = (
+        existing_challenge_expiry
+        if existing_challenge_expiry is not None
+        else created_at + timedelta(
+            minutes=LOGIN_CHALLENGE_EXPIRY_MINUTES
+        )
     )
 
-    challenge_expires_at = created_at + timedelta(
-        minutes=LOGIN_CHALLENGE_EXPIRY_MINUTES
+    otp_expires_at = min(
+        created_at + timedelta(
+            minutes=OTP_EXPIRY_MINUTES
+        ),
+        challenge_expires_at,
     )
 
     # ======================================
@@ -2390,8 +2455,8 @@ def _create_login_challenge(
                 :otp_hash,
                 :created_at,
                 :expires_at,
-                0,
-                0,
+                :attempt_count,
+                :resend_count,
                 :created_at,
                 NULL,
                 :challenge_token_hash,
@@ -2405,6 +2470,8 @@ def _create_login_challenge(
             "otp_hash": otp_hash,
             "created_at": created_at,
             "expires_at": otp_expires_at,
+            "attempt_count": initial_attempt_count,
+            "resend_count": initial_resend_count,
             "challenge_token_hash": (
                 challenge_token_hash
             ),
@@ -2458,11 +2525,18 @@ def _create_login_challenge(
 
     return {
         "challenge_token": challenge_token,
-        "otp_expires_in_seconds": (
-            OTP_EXPIRY_MINUTES * 60
+        "otp_expires_in_seconds": max(
+            0,
+            ceil(
+                (otp_expires_at - created_at).total_seconds()
+            ),
         ),
-        "challenge_expires_in_seconds": (
-            LOGIN_CHALLENGE_EXPIRY_MINUTES * 60
+        "challenge_expires_in_seconds": max(
+            0,
+            ceil(
+                (challenge_expires_at - created_at)
+                .total_seconds()
+            ),
         ),
         "login_otp_notification": {
             "recipient_email": recipient_email,
@@ -3717,4 +3791,265 @@ def logout_session(
 
         return {
             "result": "logout_success",
+        }
+
+
+
+# ==========================================
+# SECURE LOGIN OTP RESEND
+# ==========================================
+
+def resend_login_otp(
+    verification: LoginOTPResendSchema,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+
+    normalized_ip = normalize_ip_address(ip_address)
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    token_hash = hash_login_challenge_token(
+        verification.challenge_token.get_secret_value()
+    )
+
+    with engine.begin() as connection:
+
+        # 1. Check source IP restrictions.
+
+        acquire_ip_transaction_lock(
+            connection,
+            normalized_ip,
+        )
+
+        ip_status = get_ip_block_status(
+            connection,
+            normalized_ip,
+        )
+
+        if ip_status["is_blocked"]:
+
+            return {
+                "result": "ip_blocked",
+                "remaining_seconds": (
+                    ip_status["remaining_seconds"]
+                ),
+            }
+
+        # 2. Identify the challenge owner.
+
+        owner = connection.execute(
+            text("""
+                SELECT user_id
+                FROM public.email_otps
+                WHERE challenge_token_hash = :token_hash
+                    AND purpose = 'login'
+                    AND used_at IS NULL
+            """),
+            {"token_hash": token_hash},
+        ).mappings().one_or_none()
+
+        if owner is None:
+            return {"result": "invalid_challenge"}
+
+        user_id = owner["user_id"]
+
+        # 3. Lock and validate the account.
+
+        user = connection.execute(
+            text("""
+                SELECT id_number, email, is_verified
+                FROM public.users
+                WHERE id_number = :user_id
+                FOR UPDATE
+            """),
+            {"user_id": user_id},
+        ).mappings().one_or_none()
+
+        if user is None or not user["is_verified"]:
+            return {"result": "invalid_challenge"}
+
+        account_status = get_account_lockout_status(
+            connection,
+            user_id,
+        )
+
+        if account_status["is_locked"]:
+
+            return {
+                "result": "account_locked",
+                "remaining_seconds": (
+                    account_status["remaining_seconds"]
+                ),
+            }
+
+        # 4. Lock the pending OTP record.
+
+        record = connection.execute(
+            text("""
+                SELECT
+                    otp_id,
+                    email,
+                    attempt_count,
+                    resend_count,
+                    last_sent_at,
+                    challenge_expires_at,
+                    HOST(challenge_ip_address) AS source_ip
+                FROM public.email_otps
+                WHERE user_id = :user_id
+                    AND challenge_token_hash = :token_hash
+                    AND purpose = 'login'
+                    AND used_at IS NULL
+                FOR UPDATE
+            """),
+            {
+                "user_id": user_id,
+                "token_hash": token_hash,
+            },
+        ).mappings().one_or_none()
+
+        if record is None:
+            return {"result": "invalid_challenge"}
+
+        if normalize_ip_address(
+            record["source_ip"]
+        ) != normalized_ip:
+
+            return {"result": "invalid_challenge"}
+
+        if record["email"] != user["email"]:
+            return {"result": "invalid_challenge"}
+
+        current_time = connection.execute(
+            text("SELECT clock_timestamp()")
+        ).scalar_one()
+
+        # 5. Enforce challenge expiration.
+
+        if record["challenge_expires_at"] <= current_time:
+
+            return {"result": "challenge_expired"}
+
+        # 6. Preserve the incorrect OTP attempt limit.
+
+        if record["attempt_count"] >= OTP_MAX_ATTEMPTS:
+
+            return {"result": "attempts_exceeded"}
+
+        # 7. Enforce maximum resend count.
+
+        if record["resend_count"] >= OTP_MAX_RESENDS:
+
+            return {"result": "resend_limit_reached"}
+
+        # 8. Enforce the resend cooldown.
+
+        elapsed_seconds = (
+            current_time - record["last_sent_at"]
+        ).total_seconds()
+
+        remaining_seconds = max(
+            0,
+            ceil(
+                OTP_RESEND_COOLDOWN_SECONDS
+                - elapsed_seconds
+            ),
+        )
+
+        if remaining_seconds > 0:
+
+            return {
+                "result": "resend_cooldown",
+                "remaining_seconds": remaining_seconds,
+            }
+
+        # 9. Generate a replacement OTP.
+
+        otp = generate_otp()
+
+        otp_hash = hash_otp(
+            otp,
+            OTP_SECRET_KEY,
+        )
+
+        expires_at = min(
+            current_time + timedelta(
+                minutes=OTP_EXPIRY_MINUTES
+            ),
+            record["challenge_expires_at"],
+        )
+
+        # 10. Replace the previous OTP.
+        # Do not reset attempt_count or extend
+        # the absolute challenge expiration.
+
+        connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET otp_hash = :otp_hash,
+                    expires_at = :expires_at,
+                    resend_count = resend_count + 1,
+                    last_sent_at = :current_time
+                WHERE otp_id = :otp_id
+            """),
+            {
+                "otp_hash": otp_hash,
+                "expires_at": expires_at,
+                "current_time": current_time,
+                "otp_id": record["otp_id"],
+            },
+        )
+
+        # 11. Record the resend activity.
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    user_agent,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    'LOGIN_OTP_RESENT',
+                    'Replacement login OTP generated.',
+                    'success',
+                    CAST(:ip_address AS inet),
+                    :user_agent,
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": user_id,
+                "ip_address": normalized_ip,
+                "user_agent": safe_user_agent,
+            },
+        )
+
+        return {
+            "result": "otp_resent",
+            "otp_expires_in_seconds": max(
+                0,
+                ceil(
+                    (expires_at - current_time)
+                    .total_seconds()
+                ),
+            ),
+            "remaining_resends": (
+                OTP_MAX_RESENDS
+                - record["resend_count"]
+                - 1
+            ),
+            "login_otp_notification": {
+                "recipient_email": user["email"],
+                "otp": otp,
+            },
         }

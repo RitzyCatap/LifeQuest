@@ -975,3 +975,38 @@ class LoginOTPVerificationSchema(BaseModel):
             )
 
         return value
+
+
+
+# ==========================================
+# LOGIN OTP RESEND SCHEMA
+# ==========================================
+
+class LoginOTPResendSchema(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
+    challenge_token: SecretStr
+
+    @field_validator("challenge_token")
+    @classmethod
+    def validate_challenge_token(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        token = value.get_secret_value()
+
+        if re.fullmatch(
+            r"[A-Za-z0-9_-]{43}",
+            token,
+        ) is None:
+
+            raise ValueError(
+                "Invalid login challenge token."
+            )
+
+        return value

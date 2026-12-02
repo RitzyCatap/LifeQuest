@@ -22,11 +22,15 @@ from schemas import (
 from captcha import verify_captcha
 from email_service import send_registration_otp
 
+from authentication_router import router as authentication_router
+
 app = FastAPI(
     title="LifeQuest API",
     description="Secure backend for LifeQuest",
     version="0.1.0"
 )
+
+app.include_router(authentication_router)
 
 # Secure request validation error handler
 @app.exception_handler(RequestValidationError)
