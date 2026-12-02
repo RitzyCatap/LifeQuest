@@ -11,7 +11,11 @@ from sqlalchemy.engine import URL, Connection
 
 from datetime import datetime, timedelta, timezone
 
-from schemas import RegistrationSchema, LoginSchema
+from schemas import (
+    RegistrationSchema,
+    LoginSchema,
+    LoginOTPVerificationSchema,
+)
 
 from config import (
     AES_ENCRYPTION_KEY,
@@ -27,6 +31,7 @@ from config import (
     IP_BLOCK_WINDOW_MINUTES,
     IP_BLOCK_DURATION_MINUTES,
     LOGIN_CHALLENGE_EXPIRY_MINUTES,
+    SESSION_IDLE_TIMEOUT_MINUTES,
 )
 
 from security import (
@@ -39,6 +44,11 @@ from security import (
     verify_otp,
     generate_login_challenge_token,
     hash_login_challenge_token,
+    generate_session_token,
+    generate_csrf_token,
+    hash_session_token,
+    hash_csrf_token,
+    verify_csrf_token,
 )
 
 # Load configuration from backend/.env
@@ -2933,3 +2943,778 @@ def record_lockout_notification_result(
                 "user_agent": safe_user_agent,
             },
         )
+
+
+
+# ==========================================
+# SECURE LOGIN OTP VERIFICATION
+# ==========================================
+
+def _verify_login_otp(
+    connection: Connection,
+    verification: LoginOTPVerificationSchema,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+    """
+    Verify and consume a pending login OTP.
+
+    The caller must manage the transaction and
+    create the authenticated session within
+    that same transaction.
+    """
+
+    normalized_ip = normalize_ip_address(ip_address)
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    token = verification.challenge_token.get_secret_value()
+    otp = verification.otp.get_secret_value()
+
+    token_hash = hash_login_challenge_token(token)
+
+    # 1. Check source IP restrictions.
+
+    acquire_ip_transaction_lock(
+        connection,
+        normalized_ip,
+    )
+
+    ip_status = get_ip_block_status(
+        connection,
+        normalized_ip,
+    )
+
+    if ip_status["is_blocked"]:
+        return {
+            "result": "ip_blocked",
+            "remaining_seconds": (
+                ip_status["remaining_seconds"]
+            ),
+        }
+
+    # 2. Identify the pending challenge.
+
+    challenge = connection.execute(
+        text("""
+            SELECT user_id
+            FROM public.email_otps
+            WHERE challenge_token_hash = :token_hash
+                AND purpose = 'login'
+                AND used_at IS NULL
+        """),
+        {"token_hash": token_hash},
+    ).mappings().one_or_none()
+
+    if challenge is None:
+        return {"result": "invalid_challenge"}
+
+    user_id = challenge["user_id"]
+
+    # 3. Lock the associated account.
+
+    user = connection.execute(
+        text("""
+            SELECT id_number, is_verified, is_admin
+            FROM public.users
+            WHERE id_number = :user_id
+            FOR UPDATE
+        """),
+        {"user_id": user_id},
+    ).mappings().one_or_none()
+
+    if user is None or not user["is_verified"]:
+        return {"result": "invalid_challenge"}
+
+    account_status = get_account_lockout_status(
+        connection,
+        user_id,
+    )
+
+    if account_status["is_locked"]:
+        return {
+            "result": "account_locked",
+            "remaining_seconds": (
+                account_status["remaining_seconds"]
+            ),
+        }
+
+    # 4. Retrieve and lock the OTP record.
+
+    record = connection.execute(
+        text("""
+            SELECT
+                otp_id,
+                otp_hash,
+                expires_at,
+                challenge_expires_at,
+                HOST(challenge_ip_address) AS source_ip,
+                attempt_count,
+                used_at
+            FROM public.email_otps
+            WHERE user_id = :user_id
+                AND challenge_token_hash = :token_hash
+                AND purpose = 'login'
+                AND used_at IS NULL
+            FOR UPDATE
+        """),
+        {
+            "user_id": user_id,
+            "token_hash": token_hash,
+        },
+    ).mappings().one_or_none()
+
+    if record is None:
+        return {"result": "invalid_challenge"}
+
+    # 5. Define the activity logging helper.
+
+    def log_verification(description, event_status):
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    user_agent,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    'LOGIN_OTP_VERIFICATION',
+                    :description,
+                    :event_status,
+                    CAST(:ip_address AS inet),
+                    :user_agent,
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": user_id,
+                "description": description,
+                "event_status": event_status,
+                "ip_address": normalized_ip,
+                "user_agent": safe_user_agent,
+            },
+        )
+
+    # 6. Enforce IP binding.
+
+    if normalize_ip_address(
+        record["source_ip"]
+    ) != normalized_ip:
+
+        log_verification(
+            "Login challenge source IP mismatch.",
+            "blocked",
+        )
+
+        return {"result": "invalid_challenge"}
+
+    # 7. Enforce expiration.
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    if record["challenge_expires_at"] <= current_time:
+
+        log_verification(
+            "Login challenge has expired.",
+            "failure",
+        )
+
+        return {"result": "challenge_expired"}
+
+    if record["expires_at"] <= current_time:
+
+        log_verification(
+            "Login OTP has expired.",
+            "failure",
+        )
+
+        return {"result": "otp_expired"}
+
+    # 8. Enforce maximum OTP attempts.
+
+    if record["attempt_count"] >= OTP_MAX_ATTEMPTS:
+
+        log_verification(
+            "Maximum login OTP attempts reached.",
+            "blocked",
+        )
+
+        return {
+            "result": "attempts_exceeded",
+            "remaining_attempts": 0,
+        }
+
+    # 9. Verify the submitted OTP.
+
+    otp_valid = verify_otp(
+        otp,
+        record["otp_hash"],
+        OTP_SECRET_KEY,
+    )
+
+    if not otp_valid:
+
+        new_attempt_count = (
+            record["attempt_count"] + 1
+        )
+
+        connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET attempt_count = :attempt_count
+                WHERE otp_id = :otp_id
+            """),
+            {
+                "attempt_count": new_attempt_count,
+                "otp_id": record["otp_id"],
+            },
+        )
+
+        remaining_attempts = max(
+            0,
+            OTP_MAX_ATTEMPTS - new_attempt_count,
+        )
+
+        if remaining_attempts == 0:
+
+            log_verification(
+                "Maximum login OTP attempts reached.",
+                "blocked",
+            )
+
+            return {
+                "result": "attempts_exceeded",
+                "remaining_attempts": 0,
+            }
+
+        log_verification(
+            "Incorrect login OTP.",
+            "failure",
+        )
+
+        return {
+            "result": "invalid_otp",
+            "remaining_attempts": remaining_attempts,
+        }
+
+    # 10. Consume the verified OTP.
+
+    connection.execute(
+        text("""
+            UPDATE public.email_otps
+            SET used_at = clock_timestamp()
+            WHERE otp_id = :otp_id
+                AND used_at IS NULL
+        """),
+        {"otp_id": record["otp_id"]},
+    )
+
+    # 11. Record successful OTP verification.
+
+    log_verification(
+        "Login OTP verified successfully.",
+        "success",
+    )
+
+    # 12. Return internal verification result.
+
+    return {
+        "result": "otp_verified",
+        "user_id": user_id,
+        "is_admin": user["is_admin"],
+    }
+
+
+
+
+# ==========================================
+# AUTHENTICATED SESSION CREATION
+# ==========================================
+
+def _create_authenticated_session(
+    connection: Connection,
+    user_id: str,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+    """
+    Create a session only after successful
+    login OTP verification.
+
+    The caller must manage the transaction.
+    """
+
+    normalized_ip = normalize_ip_address(ip_address)
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    # Generate independent security tokens.
+
+    session_token = generate_session_token()
+
+    csrf_token = generate_csrf_token()
+
+    session_token_hash = hash_session_token(
+        session_token
+    )
+
+    csrf_token_hash = hash_csrf_token(
+        csrf_token
+    )
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    # Store only hashed tokens.
+
+    connection.execute(
+        text("""
+            INSERT INTO public.user_sessions (
+                user_id,
+                session_token_hash,
+                csrf_token_hash,
+                ip_address,
+                user_agent,
+                created_at,
+                last_activity_at,
+                is_active,
+                revoked_at
+            )
+            VALUES (
+                :user_id,
+                :session_token_hash,
+                :csrf_token_hash,
+                CAST(:ip_address AS inet),
+                :user_agent,
+                :current_time,
+                :current_time,
+                TRUE,
+                NULL
+            )
+        """),
+        {
+            "user_id": user_id,
+            "session_token_hash": session_token_hash,
+            "csrf_token_hash": csrf_token_hash,
+            "ip_address": normalized_ip,
+            "user_agent": safe_user_agent,
+            "current_time": current_time,
+        },
+    )
+
+    return {
+        "session_token": session_token,
+        "csrf_token": csrf_token,
+        "idle_timeout_seconds": (
+            SESSION_IDLE_TIMEOUT_MINUTES * 60
+        ),
+    }
+
+
+
+# ==========================================
+# COMPLETE LOGIN AUTHENTICATION
+# ==========================================
+
+def complete_login(
+    verification: LoginOTPVerificationSchema,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+    """
+    Complete login authentication atomically.
+
+    OTP consumption, lockout reset, session
+    creation, and activity logging must all
+    succeed within the same transaction.
+    """
+
+    normalized_ip = normalize_ip_address(ip_address)
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    with engine.begin() as connection:
+
+        # 1. Verify the pending login OTP.
+
+        result = _verify_login_otp(
+            connection=connection,
+            verification=verification,
+            ip_address=normalized_ip,
+            user_agent=safe_user_agent,
+        )
+
+        if result["result"] != "otp_verified":
+
+            return result
+
+        user_id = result["user_id"]
+
+        # 2. Reset account lockout counters.
+
+        reset_account_lockout(
+            connection=connection,
+            user_id=user_id,
+            ip_address=normalized_ip,
+            user_agent=safe_user_agent,
+        )
+
+        # 3. Create the authenticated session.
+
+        session = _create_authenticated_session(
+            connection=connection,
+            user_id=user_id,
+            ip_address=normalized_ip,
+            user_agent=safe_user_agent,
+        )
+
+        # 4. Record successful authentication.
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    user_agent,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    'LOGIN_SUCCESS',
+                    'Login authentication completed.',
+                    'success',
+                    CAST(:ip_address AS inet),
+                    :user_agent,
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": user_id,
+                "ip_address": normalized_ip,
+                "user_agent": safe_user_agent,
+            },
+        )
+
+        # 5. Return internal authentication data.
+
+        return {
+            "result": "login_success",
+            "user_id": user_id,
+            "is_admin": result["is_admin"],
+            **session,
+        }
+
+
+
+# ==========================================
+# AUTHENTICATED SESSION VALIDATION
+# ==========================================
+
+def _validate_session(
+    connection: Connection,
+    session_token: str,
+    ip_address: str,
+    csrf_token: str | None = None,
+    require_csrf: bool = False,
+    refresh_activity: bool = True,
+) -> dict:
+
+    try:
+        token_hash = hash_session_token(session_token)
+    except (ValueError, TypeError):
+        return {"result": "invalid_session"}
+
+    normalized_ip = normalize_ip_address(ip_address)
+
+    # Check IP restrictions.
+
+    acquire_ip_transaction_lock(
+        connection,
+        normalized_ip,
+    )
+
+    ip_status = get_ip_block_status(
+        connection,
+        normalized_ip,
+    )
+
+    if ip_status["is_blocked"]:
+        return {"result": "ip_blocked"}
+
+    # Identify the session owner.
+
+    owner = connection.execute(
+        text("""
+            SELECT user_id
+            FROM public.user_sessions
+            WHERE session_token_hash = :token_hash
+                AND is_active = TRUE
+        """),
+        {"token_hash": token_hash},
+    ).mappings().one_or_none()
+
+    if owner is None:
+        return {"result": "invalid_session"}
+
+    # Lock the account before locking the session.
+
+    user = connection.execute(
+        text("""
+            SELECT id_number, is_verified, is_admin
+            FROM public.users
+            WHERE id_number = :user_id
+            FOR UPDATE
+        """),
+        {"user_id": owner["user_id"]},
+    ).mappings().one_or_none()
+
+    if user is None or not user["is_verified"]:
+        return {"result": "invalid_session"}
+
+    # Retrieve the active session.
+
+    session = connection.execute(
+        text("""
+            SELECT
+                session_id,
+                user_id,
+                csrf_token_hash,
+                HOST(ip_address) AS source_ip,
+                last_activity_at
+            FROM public.user_sessions
+            WHERE session_token_hash = :token_hash
+                AND is_active = TRUE
+            FOR UPDATE
+        """),
+        {"token_hash": token_hash},
+    ).mappings().one_or_none()
+
+    if session is None:
+        return {"result": "invalid_session"}
+
+    # Enforce source IP binding.
+
+    if normalize_ip_address(
+        session["source_ip"]
+    ) != normalized_ip:
+
+        return {"result": "invalid_session"}
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    # Enforce the 15-minute idle timeout.
+
+    idle_duration = (
+        current_time - session["last_activity_at"]
+    )
+
+    if idle_duration >= timedelta(
+        minutes=SESSION_IDLE_TIMEOUT_MINUTES
+    ):
+
+        connection.execute(
+            text("""
+                UPDATE public.user_sessions
+                SET is_active = FALSE,
+                    revoked_at = :current_time
+                WHERE session_id = :session_id
+            """),
+            {
+                "session_id": session["session_id"],
+                "current_time": current_time,
+            },
+        )
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    'SESSION_EXPIRED',
+                    'Session expired due to inactivity.',
+                    'success',
+                    CAST(:ip_address AS inet),
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": session["user_id"],
+                "ip_address": normalized_ip,
+            },
+        )
+
+        return {"result": "session_expired"}
+
+    # Validate CSRF before allowing protected actions.
+
+    if require_csrf:
+
+        if not csrf_token or not verify_csrf_token(
+            csrf_token,
+            session["csrf_token_hash"],
+        ):
+
+            return {"result": "invalid_csrf"}
+
+    # Refresh activity only after successful validation.
+
+    if refresh_activity:
+
+        connection.execute(
+            text("""
+                UPDATE public.user_sessions
+                SET last_activity_at = :current_time
+                WHERE session_id = :session_id
+            """),
+            {
+                "session_id": session["session_id"],
+                "current_time": current_time,
+            },
+        )
+
+    return {
+        "result": "session_valid",
+        "session_id": session["session_id"],
+        "user_id": session["user_id"],
+        "is_admin": user["is_admin"],
+        "idle_timeout_seconds": (
+            SESSION_IDLE_TIMEOUT_MINUTES * 60
+        ),
+    }
+
+
+def validate_session(
+    session_token: str,
+    ip_address: str,
+    csrf_token: str | None = None,
+    require_csrf: bool = False,
+    refresh_activity: bool = True,
+) -> dict:
+
+    with engine.begin() as connection:
+
+        return _validate_session(
+            connection=connection,
+            session_token=session_token,
+            ip_address=ip_address,
+            csrf_token=csrf_token,
+            require_csrf=require_csrf,
+            refresh_activity=refresh_activity,
+        )
+
+
+
+# ==========================================
+# SECURE SESSION LOGOUT
+# ==========================================
+
+def logout_session(
+    session_token: str,
+    csrf_token: str,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+
+    normalized_ip = normalize_ip_address(ip_address)
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent is not None
+        else None
+    )
+
+    with engine.begin() as connection:
+
+        result = _validate_session(
+            connection=connection,
+            session_token=session_token,
+            ip_address=normalized_ip,
+            csrf_token=csrf_token,
+            require_csrf=True,
+            refresh_activity=False,
+        )
+
+        if result["result"] != "session_valid":
+
+            return result
+
+        # Revoke the authenticated session.
+
+        connection.execute(
+            text("""
+                UPDATE public.user_sessions
+                SET is_active = FALSE,
+                    revoked_at = clock_timestamp()
+                WHERE session_id = :session_id
+            """),
+            {
+                "session_id": result["session_id"],
+            },
+        )
+
+        # Record the logout event.
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    user_agent,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    'LOGOUT',
+                    'User session revoked successfully.',
+                    'success',
+                    CAST(:ip_address AS inet),
+                    :user_agent,
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": result["user_id"],
+                "ip_address": normalized_ip,
+                "user_agent": safe_user_agent,
+            },
+        )
+
+        return {
+            "result": "logout_success",
+        }

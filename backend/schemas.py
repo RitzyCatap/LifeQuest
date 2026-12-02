@@ -898,3 +898,80 @@ class LoginSchema(BaseModel):
             )
 
         return value
+
+
+
+# ==========================================
+# LOGIN OTP VERIFICATION SCHEMA
+# ==========================================
+
+class LoginOTPVerificationSchema(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
+    challenge_token: SecretStr
+    otp: SecretStr
+
+    # ======================================
+    # VALIDATE LOGIN CHALLENGE TOKEN
+    # ======================================
+
+    @field_validator("challenge_token")
+    @classmethod
+    def validate_challenge_token(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        token = value.get_secret_value()
+
+        if not token or not token.strip():
+
+            raise ValueError(
+                "Login challenge token is required."
+            )
+
+        if re.fullmatch(
+            r"[A-Za-z0-9_-]{43}",
+            token,
+        ) is None:
+
+            raise ValueError(
+                "Invalid login challenge token."
+            )
+
+        return value
+
+    # ======================================
+    # VALIDATE LOGIN OTP
+    # ======================================
+
+    @field_validator("otp")
+    @classmethod
+    def validate_login_otp(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        otp = value.get_secret_value()
+
+        if not otp or not otp.strip():
+
+            raise ValueError(
+                "Verification code is required."
+            )
+
+        if re.fullmatch(
+            r"[0-9]{6}",
+            otp,
+        ) is None:
+
+            raise ValueError(
+                "Verification code must contain "
+                "exactly 6 digits."
+            )
+
+        return value

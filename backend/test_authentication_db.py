@@ -13,10 +13,15 @@ from database import (
     get_ip_block_status,
     count_recent_ip_failures,
     record_failed_login_attempt,
+    complete_login,
+    validate_session,
+    logout_session,
 )
 
-from schemas import LoginSchema
-
+from schemas import (
+    LoginSchema,
+    LoginOTPVerificationSchema,
+)
 
 from datetime import timedelta
 
@@ -25,12 +30,16 @@ from config import (
     OTP_EXPIRY_MINUTES,
     OTP_RESEND_COOLDOWN_SECONDS,
     LOGIN_CHALLENGE_EXPIRY_MINUTES,
+    SESSION_IDLE_TIMEOUT_MINUTES,
+    OTP_MAX_ATTEMPTS,
 )
 
 from security import (
     hash_password,
     hash_login_challenge_token,
     verify_otp,
+    hash_session_token,
+    hash_csrf_token,
 )
 
 
@@ -1347,6 +1356,532 @@ class TestAuthenticationDB(unittest.TestCase):
                 self.CORRECT_PASSWORD,
                 description,
             )
+
+    
+    # ======================================
+    # OTP AND SESSION INTEGRATION TESTS
+    # ======================================
+
+    def prepare_otp_verification(self):
+
+        challenge = self.create_test_login_challenge()
+
+        return LoginOTPVerificationSchema(
+            challenge_token=challenge["challenge_token"],
+            otp=challenge["login_otp_notification"]["otp"],
+        )
+
+    def finish_test_login(self):
+
+        verification = self.prepare_otp_verification()
+
+        return complete_login(
+            verification,
+            self.ip_address,
+        )
+
+    def get_session_records(self):
+
+        return self.connection.execute(
+            text("""
+                SELECT *
+                FROM public.user_sessions
+                WHERE user_id = :user_id
+                ORDER BY session_id DESC
+            """),
+            {"user_id": self.user_id},
+        ).mappings().all()
+
+    # TEST 43
+
+    def test_complete_login_success(self):
+
+        result = self.finish_test_login()
+
+        self.assertEqual(
+            result["result"],
+            "login_success",
+        )
+
+        self.assertEqual(
+            result["user_id"],
+            self.user_id,
+        )
+
+        self.assertEqual(
+            len(self.get_session_records()),
+            1,
+        )
+
+    # TEST 44
+
+    def test_session_tokens_stored_as_hashes(self):
+
+        result = self.finish_test_login()
+
+        session = self.get_session_records()[0]
+
+        self.assertEqual(
+            session["session_token_hash"],
+            hash_session_token(result["session_token"]),
+        )
+
+        self.assertEqual(
+            session["csrf_token_hash"],
+            hash_csrf_token(result["csrf_token"]),
+        )
+
+        self.assertNotEqual(
+            result["session_token"],
+            result["csrf_token"],
+        )
+
+    # TEST 45
+
+    def test_successful_login_consumes_otp(self):
+
+        self.finish_test_login()
+
+        record = self.get_login_otp_records()[0]
+
+        self.assertIsNotNone(record["used_at"])
+
+    # TEST 46
+
+    def test_login_otp_replay_rejected(self):
+
+        verification = self.prepare_otp_verification()
+
+        first = complete_login(
+            verification,
+            self.ip_address,
+        )
+
+        second = complete_login(
+            verification,
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            first["result"],
+            "login_success",
+        )
+
+        self.assertEqual(
+            second["result"],
+            "invalid_challenge",
+        )
+
+        self.assertEqual(
+            len(self.get_session_records()),
+            1,
+        )
+
+    # TEST 47
+
+    def test_incorrect_login_otp(self):
+
+        verification = self.prepare_otp_verification()
+
+        correct = verification.otp.get_secret_value()
+
+        wrong = (
+            "000000"
+            if correct != "000000"
+            else "111111"
+        )
+
+        invalid = LoginOTPVerificationSchema(
+            challenge_token=(
+                verification.challenge_token.get_secret_value()
+            ),
+            otp=wrong,
+        )
+
+        result = complete_login(
+            invalid,
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "invalid_otp",
+        )
+
+        self.assertEqual(
+            self.get_login_otp_records()[0]["attempt_count"],
+            1,
+        )
+
+        self.assertEqual(
+            len(self.get_session_records()),
+            0,
+        )
+
+    # TEST 48
+
+    def test_login_otp_attempt_limit(self):
+
+        verification = self.prepare_otp_verification()
+
+        correct = verification.otp.get_secret_value()
+
+        wrong = (
+            "000000"
+            if correct != "000000"
+            else "111111"
+        )
+
+        invalid = LoginOTPVerificationSchema(
+            challenge_token=(
+                verification.challenge_token.get_secret_value()
+            ),
+            otp=wrong,
+        )
+
+        for _ in range(OTP_MAX_ATTEMPTS):
+
+            result = complete_login(
+                invalid,
+                self.ip_address,
+            )
+
+        self.assertEqual(
+            result["result"],
+            "attempts_exceeded",
+        )
+
+        result = complete_login(
+            verification,
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "attempts_exceeded",
+        )
+
+        self.assertEqual(
+            len(self.get_session_records()),
+            0,
+        )
+
+    # TEST 49
+
+    def test_login_otp_ip_binding(self):
+
+        verification = self.prepare_otp_verification()
+
+        result = complete_login(
+            verification,
+            "192.0.2.250",
+        )
+
+        self.assertEqual(
+            result["result"],
+            "invalid_challenge",
+        )
+
+        self.assertEqual(
+            len(self.get_session_records()),
+            0,
+        )
+
+    # TEST 50
+
+    def test_expired_login_otp_rejected(self):
+
+        verification = self.prepare_otp_verification()
+
+        self.connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET created_at =
+                        clock_timestamp() - INTERVAL '6 minutes',
+                    expires_at =
+                        clock_timestamp() - INTERVAL '1 minute',
+                    challenge_expires_at =
+                        clock_timestamp() + INTERVAL '4 minutes'
+                WHERE user_id = :user_id
+                    AND purpose = 'login'
+            """),
+            {"user_id": self.user_id},
+        )
+
+        result = complete_login(
+            verification,
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "otp_expired",
+        )
+
+    # TEST 51
+
+    def test_expired_login_challenge_rejected(self):
+
+        verification = self.prepare_otp_verification()
+
+        self.connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET created_at =
+                        clock_timestamp() - INTERVAL '11 minutes',
+                    expires_at =
+                        clock_timestamp() - INTERVAL '6 minutes',
+                    challenge_expires_at =
+                        clock_timestamp() - INTERVAL '1 minute'
+                WHERE user_id = :user_id
+                    AND purpose = 'login'
+            """),
+            {"user_id": self.user_id},
+        )
+
+        result = complete_login(
+            verification,
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "challenge_expired",
+        )
+
+    # TEST 52
+
+    def test_authenticated_session_validation(self):
+
+        login = self.finish_test_login()
+
+        result = validate_session(
+            login["session_token"],
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "session_valid",
+        )
+
+    # TEST 53
+
+    def test_invalid_session_token_rejected(self):
+
+        result = validate_session(
+            "invalid-token",
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "invalid_session",
+        )
+
+    # TEST 54
+
+    def test_session_ip_binding(self):
+
+        login = self.finish_test_login()
+
+        result = validate_session(
+            login["session_token"],
+            "192.0.2.250",
+        )
+
+        self.assertEqual(
+            result["result"],
+            "invalid_session",
+        )
+
+    # TEST 55
+
+    def test_session_idle_timeout(self):
+
+        login = self.finish_test_login()
+
+        self.connection.execute(
+            text("""
+                UPDATE public.user_sessions
+                SET created_at =
+                        clock_timestamp()
+                        - make_interval(mins => :minutes),
+                    last_activity_at =
+                        clock_timestamp()
+                        - make_interval(mins => :minutes)
+                WHERE user_id = :user_id
+            """),
+            {
+                "user_id": self.user_id,
+                "minutes": SESSION_IDLE_TIMEOUT_MINUTES + 1,
+            },
+        )
+
+        result = validate_session(
+            login["session_token"],
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "session_expired",
+        )
+
+        session = self.get_session_records()[0]
+
+        self.assertFalse(session["is_active"])
+
+        self.assertIsNotNone(session["revoked_at"])
+
+    # TEST 56
+
+    def test_valid_csrf_accepted(self):
+
+        login = self.finish_test_login()
+
+        result = validate_session(
+            login["session_token"],
+            self.ip_address,
+            csrf_token=login["csrf_token"],
+            require_csrf=True,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "session_valid",
+        )
+
+    # TEST 57
+
+    def test_invalid_csrf_rejected(self):
+
+        login = self.finish_test_login()
+
+        result = validate_session(
+            login["session_token"],
+            self.ip_address,
+            csrf_token="invalid-csrf",
+            require_csrf=True,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "invalid_csrf",
+        )
+
+    # TEST 58
+
+    def test_missing_csrf_rejected(self):
+
+        login = self.finish_test_login()
+
+        result = validate_session(
+            login["session_token"],
+            self.ip_address,
+            require_csrf=True,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "invalid_csrf",
+        )
+
+    # TEST 59
+
+    def test_secure_logout(self):
+
+        login = self.finish_test_login()
+
+        result = logout_session(
+            login["session_token"],
+            login["csrf_token"],
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "logout_success",
+        )
+
+        session = self.get_session_records()[0]
+
+        self.assertFalse(session["is_active"])
+
+        self.assertIsNotNone(session["revoked_at"])
+
+    # TEST 60
+
+    def test_logged_out_session_rejected(self):
+
+        login = self.finish_test_login()
+
+        logout_session(
+            login["session_token"],
+            login["csrf_token"],
+            self.ip_address,
+        )
+
+        result = validate_session(
+            login["session_token"],
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "invalid_session",
+        )
+
+    # TEST 61
+
+    def test_logout_requires_valid_csrf(self):
+
+        login = self.finish_test_login()
+
+        result = logout_session(
+            login["session_token"],
+            "invalid-csrf",
+            self.ip_address,
+        )
+
+        self.assertEqual(
+            result["result"],
+            "invalid_csrf",
+        )
+
+        self.assertTrue(
+            self.get_session_records()[0]["is_active"]
+        )
+
+    # TEST 62
+
+    def test_session_creation_failure_rolls_back_otp(self):
+
+        verification = self.prepare_otp_verification()
+
+        with patch(
+            "database._create_authenticated_session",
+            side_effect=RuntimeError(
+                "Simulated session creation failure."
+            ),
+        ):
+
+            with self.assertRaises(RuntimeError):
+
+                complete_login(
+                    verification,
+                    self.ip_address,
+                )
+
+        self.assertIsNone(
+            self.get_login_otp_records()[0]["used_at"]
+        )
+
+        self.assertEqual(
+            len(self.get_session_records()),
+            0,
+        )
+
 
 
 # ==========================================
