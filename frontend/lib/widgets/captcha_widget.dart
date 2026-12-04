@@ -34,6 +34,7 @@ class CaptchaWidget extends StatelessWidget {
               {
                     'sitekey': siteKey.toJS,
                     'theme': 'dark'.toJS,
+                    'size': 'normal'.toJS,
                     'callback': ((JSString token) {
                       onVerified(token.toDart);
                     }).toJS,
