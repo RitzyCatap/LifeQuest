@@ -25,6 +25,8 @@ from email_service import send_registration_otp
 from authentication_router import router as authentication_router
 from password_recovery_router import router as password_recovery_router
 
+from admin_router import router as admin_router
+
 app = FastAPI(
     title="LifeQuest API",
     description="Secure backend for LifeQuest",
@@ -33,6 +35,7 @@ app = FastAPI(
 
 app.include_router(authentication_router)
 app.include_router(password_recovery_router)
+app.include_router(admin_router)
 
 # Secure request validation error handler
 @app.exception_handler(RequestValidationError)
