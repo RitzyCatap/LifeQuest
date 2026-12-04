@@ -4,6 +4,8 @@ import '../../core/app_theme.dart';
 
 import 'login_screen.dart';
 
+import 'registration_screen.dart';
+
 class WelcomeScreen extends StatelessWidget {
   const WelcomeScreen({super.key});
 
@@ -133,6 +135,28 @@ class WelcomeScreen extends StatelessWidget {
                         },
                         icon: const Icon(Icons.login_rounded),
                         label: const Text('Continue Your Journey'),
+                      ),
+                    ),
+
+                    const SizedBox(height: 12),
+
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => const RegistrationScreen(),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.person_add_alt_1),
+                        label: const Text('Create Your Adventurer'),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 52),
+                          foregroundColor: AppTheme.gold,
+                          side: const BorderSide(color: AppTheme.gold),
+                        ),
                       ),
                     ),
 
