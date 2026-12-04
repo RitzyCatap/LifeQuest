@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
 
+import 'login_screen.dart';
+
 class WelcomeScreen extends StatelessWidget {
   const WelcomeScreen({super.key});
 
@@ -118,6 +120,23 @@ class WelcomeScreen extends StatelessWidget {
                     ),
 
                     const SizedBox(height: 36),
+
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => const LoginScreen(),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.login_rounded),
+                        label: const Text('Continue Your Journey'),
+                      ),
+                    ),
+
+                    const SizedBox(height: 24),
 
                     const Row(
                       mainAxisAlignment: MainAxisAlignment.center,
