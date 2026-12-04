@@ -14,6 +14,9 @@ class LifeQuestApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      scrollBehavior: const MaterialScrollBehavior().copyWith(
+        scrollbars: false,
+      ),
       title: 'LifeQuest',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.darkTheme,

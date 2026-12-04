@@ -158,29 +158,44 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     TextInputType? keyboard,
     String? Function(String)? validate,
     Widget? suffix,
+    String? hint,
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
-      child: TextFormField(
-        controller: _fields[key],
-        enabled: !_busy,
-        obscureText: secret,
-        maxLength: maxLength,
-        maxLines: lines,
-        keyboardType: keyboard,
-        onChanged: (_) => setState(() {}),
-        decoration: InputDecoration(labelText: label, suffixIcon: suffix),
-        validator: (input) {
-          final text = input ?? '';
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            required ? '$label *' : label,
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(height: 8),
+          TextFormField(
+            controller: _fields[key],
+            enabled: !_busy,
+            obscureText: secret,
+            maxLength: maxLength,
+            maxLines: lines,
+            keyboardType: keyboard,
+            onChanged: (_) => setState(() {}),
+            decoration: InputDecoration(
+              hintText: hint ?? 'Enter $label',
+              suffixIcon: suffix,
+              hintStyle: const TextStyle(color: AppTheme.muted),
+            ),
+            validator: (input) {
+              final text = input ?? '';
 
-          if (required && text.trim().isEmpty) {
-            return '$label is required.';
-          }
+              if (required && text.trim().isEmpty) {
+                return '$label is required.';
+              }
 
-          if (!required && text.isEmpty) return null;
+              if (!required && text.isEmpty) return null;
 
-          return validate?.call(text);
-        },
+              return validate?.call(text);
+            },
+          ),
+        ],
       ),
     );
   }
@@ -188,51 +203,68 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
   Widget _dateField(String key, String label) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
-      child: TextFormField(
-        controller: _fields[key],
-        readOnly: true,
-        enabled: !_busy,
-        decoration: InputDecoration(
-          labelText: label,
-          suffixIcon: const Icon(Icons.calendar_month),
-        ),
-        onTap: () async {
-          final now = DateTime.now();
-          final today = DateTime(now.year, now.month, now.day);
-          final birth = key == 'birth_date';
-
-          final first = birth
-              ? DateTime(1900)
-              : today.add(const Duration(days: 1));
-
-          final last = birth ? today : DateTime(now.year + 100);
-
-          final selected = await showDatePicker(
-            context: context,
-            firstDate: first,
-            lastDate: last,
-            initialDate:
-                DateTime.tryParse(value(key)) ??
-                (birth ? DateTime(now.year - 18, now.month, now.day) : first),
-          );
-
-          if (selected == null || !mounted) return;
-
-          setState(() {
-            _fields[key]!.text = selected.toIso8601String().split('T').first;
-          });
-        },
-        validator: (input) {
-          if (input == null || input.isEmpty) {
-            return '$label is required.';
-          }
-
-          if (key == 'birth_date' && (_age ?? 0) < 18) {
-            return 'You must be at least 18 years old.';
-          }
-
-          return null;
-        },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '$label *',
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(height: 8),
+          TextFormField(
+            controller: _fields[key],
+            readOnly: true,
+            enabled: !_busy,
+            decoration: const InputDecoration(
+              hintText: 'YYYY-MM-DD',
+              suffixIcon: Icon(Icons.calendar_month),
+            ),
+            onTap: () async {
+              final now = DateTime.now();
+              final today = DateTime(now.year, now.month, now.day);
+              final birth = key == 'birth_date';
+              final first = birth
+                  ? DateTime(1900)
+                  : DateTime(now.year, now.month, now.day + 1);
+              final last = birth ? today : DateTime(now.year + 100);
+              final existing = DateTime.tryParse(value(key));
+              final initial =
+                  existing != null &&
+                      !existing.isBefore(first) &&
+                      !existing.isAfter(last)
+                  ? existing
+                  : (birth
+                        ? DateTime(now.year - 18, now.month, now.day)
+                        : first);
+              final selected = await showDatePicker(
+                context: context,
+                firstDate: first,
+                lastDate: last,
+                initialDate: initial,
+                initialDatePickerMode: birth
+                    ? DatePickerMode.year
+                    : DatePickerMode.day,
+                helpText: birth
+                    ? 'SELECT YOUR BIRTHDATE'
+                    : 'SELECT TARGET SAVINGS DATE',
+              );
+              if (selected == null || !mounted) return;
+              setState(() {
+                _fields[key]!.text = selected
+                    .toIso8601String()
+                    .split('T')
+                    .first;
+              });
+            },
+            validator: (input) {
+              if (input == null || input.isEmpty) return '$label is required.';
+              if (key == 'birth_date' && (_age ?? 0) < 18) {
+                return 'You must be at least 18 years old.';
+              }
+              return null;
+            },
+          ),
+        ],
       ),
     );
   }
@@ -261,32 +293,68 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
         return [
           _field(
             'id_number',
-            'ID Number (xxxx-xxxx)',
+            'ID Number',
+            hint: 'e.g., 2024-1234',
             maxLength: 9,
             validate: (text) => RegExp(r'^[0-9]{4}-[0-9]{4}$').hasMatch(text)
                 ? null
                 : 'ID Number must follow xxxx-xxxx.',
           ),
-          _field('first_name', 'First Name', maxLength: 50),
+          _field('first_name', 'First Name', hint: 'e.g., Juan', maxLength: 50),
           _field(
             'middle_name',
             'Middle Name (Optional)',
+            hint: 'e.g., Santos',
             required: false,
             maxLength: 50,
           ),
-          _field('last_name', 'Family Name', maxLength: 50),
+          _field(
+            'last_name',
+            'Family Name',
+            hint: 'e.g., Dela Cruz',
+            maxLength: 50,
+          ),
           _field(
             'name_extension',
             'Name Extension (Optional)',
+            hint: 'e.g., Jr., Sr., III',
             required: false,
             maxLength: 50,
           ),
           _dateField('birth_date', 'Birthdate'),
-          if (_age != null)
-            Text(
-              'Age: $_age years old',
-              style: const TextStyle(color: AppTheme.gold),
+          const Text(
+            'Age (Automatically calculated)',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(height: 8),
+          InputDecorator(
+            decoration: const InputDecoration(
+              suffixIcon: Icon(Icons.lock_outline),
             ),
+            child: Text(
+              _age == null ? 'Select your birthdate' : '$_age years old',
+              style: TextStyle(
+                color: _age == null
+                    ? AppTheme.muted
+                    : (_age ?? 0) < 18
+                    ? AppTheme.danger
+                    : AppTheme.gold,
+              ),
+            ),
+          ),
+          if (_age != null && _age! < 18)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text(
+                'You must be at least 18 years old to register.',
+                style: TextStyle(color: AppTheme.danger),
+              ),
+            ),
+          const SizedBox(height: 16),
+          const Text(
+            '* Required fields',
+            style: TextStyle(color: AppTheme.muted, fontSize: 12),
+          ),
         ];
 
       case 1:
@@ -835,6 +903,9 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                       LinearProgressIndicator(
                         value: (_step + 1) / 7,
                         color: AppTheme.primary,
+                        backgroundColor: AppTheme.border,
+                        minHeight: 6,
+                        borderRadius: BorderRadius.circular(10),
                       ),
                       const SizedBox(height: 28),
                       ..._stepFields(),
