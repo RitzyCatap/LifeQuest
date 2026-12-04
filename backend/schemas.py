@@ -1010,3 +1010,233 @@ class LoginOTPResendSchema(BaseModel):
             )
 
         return value
+
+
+# ==========================================
+# PASSWORD RECOVERY REQUEST SCHEMA
+# ==========================================
+
+class ForgotPasswordSchema(OTPResendSchema):
+
+    captcha_token: SecretStr
+
+    @field_validator("captcha_token")
+    @classmethod
+    def validate_recovery_captcha(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        token = value.get_secret_value()
+
+        if not token.strip() or len(token) > 4096:
+            raise ValueError(
+                "Please complete the CAPTCHA verification."
+            )
+
+        return value
+
+
+# ==========================================
+# CHANGE PASSWORD REQUEST SCHEMA
+# ==========================================
+
+class ChangePasswordRequestSchema(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
+    current_password: SecretStr
+
+    @field_validator("current_password")
+    @classmethod
+    def validate_current_password(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        password = value.get_secret_value()
+
+        if not password:
+            raise ValueError(
+                "Current password is required."
+            )
+
+        if not 8 <= len(password) <= 64:
+            raise ValueError(
+                "Password must be 8–64 characters."
+            )
+
+        return value
+
+
+# ==========================================
+# RECOVERY CHALLENGE SCHEMA
+# ==========================================
+
+class RecoveryChallengeSchema(BaseModel):
+
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+    )
+
+    challenge_token: SecretStr
+
+    @field_validator("challenge_token")
+    @classmethod
+    def validate_recovery_token(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        token = value.get_secret_value()
+
+        if re.fullmatch(
+            r"[A-Za-z0-9_-]{43}",
+            token,
+        ) is None:
+            raise ValueError(
+                "Invalid password recovery token."
+            )
+
+        return value
+
+
+# ==========================================
+# RECOVERY OTP VERIFICATION SCHEMA
+# ==========================================
+
+class RecoveryOTPVerificationSchema(
+    RecoveryChallengeSchema
+):
+
+    otp: SecretStr
+
+    @field_validator("otp")
+    @classmethod
+    def validate_recovery_otp(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        if re.fullmatch(
+            r"[0-9]{6}",
+            value.get_secret_value(),
+        ) is None:
+            raise ValueError(
+                "Verification code must contain exactly 6 digits."
+            )
+
+        return value
+
+
+# ==========================================
+# RECOVERY OTP RESEND SCHEMA
+# ==========================================
+
+class RecoveryOTPResendSchema(
+    RecoveryChallengeSchema
+):
+    pass
+
+
+# ==========================================
+# RECOVERY SECURITY ANSWERS SCHEMA
+# ==========================================
+
+class RecoveryAnswersSchema(
+    RecoveryChallengeSchema
+):
+
+    security_answers: list[SecurityAnswerSchema] = Field(
+        min_length=REQUIRED_SECURITY_QUESTIONS,
+        max_length=REQUIRED_SECURITY_QUESTIONS,
+    )
+
+    @field_validator("security_answers")
+    @classmethod
+    def validate_recovery_answers(
+        cls,
+        value: list[SecurityAnswerSchema],
+    ) -> list[SecurityAnswerSchema]:
+
+        question_ids = {
+            item.question_id
+            for item in value
+        }
+
+        if len(question_ids) != REQUIRED_SECURITY_QUESTIONS:
+            raise ValueError(
+                "Please answer three different "
+                "authentication questions."
+            )
+
+        return value
+
+
+# ==========================================
+# PASSWORD RECOVERY COMPLETION SCHEMA
+# ==========================================
+
+class PasswordRecoveryCompletionSchema(
+    RecoveryChallengeSchema
+):
+
+    new_password: SecretStr
+    confirm_password: SecretStr
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        password = value.get_secret_value()
+
+        if not (
+            MIN_PASSWORD_LENGTH
+            <= len(password)
+            <= MAX_PASSWORD_LENGTH
+        ):
+            raise ValueError(
+                "Password must be 8–64 characters."
+            )
+
+        if get_password_strength(password) == "Weak":
+            raise ValueError(
+                "Password is too weak. Use at least three "
+                "different character categories."
+            )
+
+        return value
+
+    @field_validator("confirm_password")
+    @classmethod
+    def validate_recovery_confirmation(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+
+        if len(value.get_secret_value()) > MAX_PASSWORD_LENGTH:
+            raise ValueError(
+                "Re-enter Password must not exceed 64 characters."
+            )
+
+        return value
+
+    @model_validator(mode="after")
+    def validate_new_password_match(self):
+
+        if (
+            self.new_password.get_secret_value()
+            != self.confirm_password.get_secret_value()
+        ):
+            raise ValueError(
+                "Passwords do not match."
+            )
+
+        return self

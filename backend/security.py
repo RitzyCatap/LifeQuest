@@ -356,3 +356,63 @@ def verify_csrf_token(
     except (ValueError, TypeError):
 
         return False
+
+
+# ==========================================
+# PASSWORD RECOVERY TOKEN SECURITY
+# ==========================================
+
+RECOVERY_TOKEN_BYTES = 32
+RECOVERY_TOKEN_LENGTH = 43
+
+
+def generate_recovery_token() -> str:
+    return secrets.token_urlsafe(
+        RECOVERY_TOKEN_BYTES
+    )
+
+
+def hash_recovery_token(token: str) -> str:
+
+    if not isinstance(token, str):
+        raise ValueError(
+            "Invalid password recovery token."
+        )
+
+    if re.fullmatch(
+        r"[A-Za-z0-9_-]{43}",
+        token,
+    ) is None:
+        raise ValueError(
+            "Invalid password recovery token."
+        )
+
+    return hashlib.sha256(
+        token.encode("ascii")
+    ).hexdigest()
+
+
+def verify_recovery_token(
+    token: str,
+    stored_hash: str,
+) -> bool:
+
+    if not isinstance(stored_hash, str):
+        return False
+
+    if re.fullmatch(
+        r"[0-9a-f]{64}",
+        stored_hash,
+    ) is None:
+        return False
+
+    try:
+        computed_hash = hash_recovery_token(token)
+
+        return hmac.compare_digest(
+            computed_hash,
+            stored_hash,
+        )
+
+    except (ValueError, TypeError):
+        return False

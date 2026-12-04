@@ -16,6 +16,13 @@ from schemas import (
     LoginSchema,
     LoginOTPVerificationSchema,
     LoginOTPResendSchema,
+    ForgotPasswordSchema,
+    ChangePasswordRequestSchema,
+    RecoveryChallengeSchema,
+    RecoveryOTPVerificationSchema,
+    RecoveryOTPResendSchema,
+    RecoveryAnswersSchema,
+    PasswordRecoveryCompletionSchema,
 )
 
 from config import (
@@ -33,6 +40,9 @@ from config import (
     IP_BLOCK_DURATION_MINUTES,
     LOGIN_CHALLENGE_EXPIRY_MINUTES,
     SESSION_IDLE_TIMEOUT_MINUTES,
+    PASSWORD_RECOVERY_CHALLENGE_EXPIRY_MINUTES,
+    PASSWORD_RECOVERY_MAX_ANSWER_ATTEMPTS,
+    PASSWORD_HISTORY_LIMIT,
 )
 
 from security import (
@@ -50,6 +60,10 @@ from security import (
     hash_session_token,
     hash_csrf_token,
     verify_csrf_token,
+    verify_security_answer,
+    generate_recovery_token,
+    hash_recovery_token,
+    verify_recovery_token,
 )
 
 # Load configuration from backend/.env
@@ -4052,4 +4066,1247 @@ def resend_login_otp(
                 "recipient_email": user["email"],
                 "otp": otp,
             },
+        }
+
+
+# ==========================================
+# PASSWORD RECOVERY CHALLENGE GENERATION
+# ==========================================
+
+def _create_password_recovery_challenge(
+    connection: Connection,
+    user_id: str,
+    email: str,
+    purpose: str,
+    ip_address: str,
+) -> dict:
+
+    if purpose not in (
+        "forgot_password",
+        "change_password",
+    ):
+        raise ValueError("Invalid recovery purpose.")
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    # Enforce a cooldown between recovery requests.
+
+    latest = connection.execute(
+        text("""
+            SELECT created_at, otp_last_sent_at
+            FROM public.password_recovery_challenges
+            WHERE user_id = :user_id
+            ORDER BY recovery_id DESC
+            LIMIT 1
+        """),
+        {"user_id": user_id},
+    ).mappings().one_or_none()
+
+    if latest is not None:
+
+        elapsed = (
+            current_time - latest["otp_last_sent_at"]
+        ).total_seconds()
+
+        if elapsed < OTP_RESEND_COOLDOWN_SECONDS:
+            return {"result": "recovery_cooldown"}
+
+    # Invalidate previous unfinished challenges.
+
+    connection.execute(
+        text("""
+            UPDATE public.password_recovery_challenges
+            SET invalidated_at = :current_time
+            WHERE user_id = :user_id
+                AND completed_at IS NULL
+                AND invalidated_at IS NULL
+        """),
+        {
+            "user_id": user_id,
+            "current_time": current_time,
+        },
+    )
+
+    challenge_token = generate_recovery_token()
+    otp = generate_otp()
+
+    challenge_expires_at = (
+        current_time + timedelta(
+            minutes=PASSWORD_RECOVERY_CHALLENGE_EXPIRY_MINUTES
+        )
+    )
+
+    otp_expires_at = min(
+        current_time + timedelta(
+            minutes=OTP_EXPIRY_MINUTES
+        ),
+        challenge_expires_at,
+    )
+
+    connection.execute(
+        text("""
+            INSERT INTO public.password_recovery_challenges (
+                user_id,
+                purpose,
+                challenge_token_hash,
+                ip_address,
+                otp_hash,
+                otp_expires_at,
+                otp_last_sent_at,
+                created_at,
+                expires_at
+            )
+            VALUES (
+                :user_id,
+                :purpose,
+                :challenge_token_hash,
+                CAST(:ip_address AS inet),
+                :otp_hash,
+                :otp_expires_at,
+                :current_time,
+                :current_time,
+                :expires_at
+            )
+        """),
+        {
+            "user_id": user_id,
+            "purpose": purpose,
+            "challenge_token_hash": hash_recovery_token(
+                challenge_token
+            ),
+            "ip_address": ip_address,
+            "otp_hash": hash_otp(
+                otp,
+                OTP_SECRET_KEY,
+            ),
+            "otp_expires_at": otp_expires_at,
+            "current_time": current_time,
+            "expires_at": challenge_expires_at,
+        },
+    )
+
+    connection.execute(
+        text("""
+            INSERT INTO public.activity_logs (
+                user_id,
+                event_type,
+                event_description,
+                event_status,
+                ip_address,
+                created_at
+            )
+            VALUES (
+                :user_id,
+                'PASSWORD_RECOVERY_STARTED',
+                :description,
+                'success',
+                CAST(:ip_address AS inet),
+                clock_timestamp()
+            )
+        """),
+        {
+            "user_id": user_id,
+            "description": (
+                f"Password recovery initiated: {purpose}."
+            ),
+            "ip_address": ip_address,
+        },
+    )
+
+    # Internal result only.
+    # Never expose the OTP through an API response.
+
+    return {
+        "result": "recovery_otp_required",
+        "challenge_token": challenge_token,
+        "recipient_email": email,
+        "otp": otp,
+        "purpose": purpose,
+        "otp_expiry_seconds": OTP_EXPIRY_MINUTES * 60,
+    }
+
+
+# ==========================================
+# FORGOT PASSWORD INITIATION
+# ==========================================
+
+def initiate_forgot_password(
+    recovery: ForgotPasswordSchema,
+    ip_address: str,
+) -> dict:
+
+    normalized_ip = normalize_ip_address(ip_address)
+
+    with engine.begin() as connection:
+
+        acquire_ip_transaction_lock(
+            connection,
+            normalized_ip,
+        )
+
+        if get_ip_block_status(
+            connection,
+            normalized_ip,
+        )["is_blocked"]:
+
+            return {"result": "ip_blocked"}
+
+        user = connection.execute(
+            text("""
+                SELECT
+                    id_number,
+                    email,
+                    is_verified
+                FROM public.users
+                WHERE LOWER(email) = LOWER(:email)
+                FOR UPDATE
+            """),
+            {"email": str(recovery.email)},
+        ).mappings().one_or_none()
+
+        if user is None or not user["is_verified"]:
+
+            return {"result": "recovery_unavailable"}
+
+        return _create_password_recovery_challenge(
+            connection=connection,
+            user_id=user["id_number"],
+            email=user["email"],
+            purpose="forgot_password",
+            ip_address=normalized_ip,
+        )
+
+
+# ==========================================
+# CHANGE PASSWORD INITIATION
+# ==========================================
+
+def initiate_change_password(
+    recovery: ChangePasswordRequestSchema,
+    session_token: str,
+    csrf_token: str,
+    ip_address: str,
+) -> dict:
+
+    normalized_ip = normalize_ip_address(ip_address)
+
+    with engine.begin() as connection:
+
+        session = _validate_session(
+            connection=connection,
+            session_token=session_token,
+            ip_address=normalized_ip,
+            csrf_token=csrf_token,
+            require_csrf=True,
+            refresh_activity=False,
+        )
+
+        if session["result"] != "session_valid":
+            return session
+
+        user = connection.execute(
+            text("""
+                SELECT
+                    id_number,
+                    email,
+                    password_hash
+                FROM public.users
+                WHERE id_number = :user_id
+                FOR UPDATE
+            """),
+            {"user_id": session["user_id"]},
+        ).mappings().one_or_none()
+
+        if user is None:
+            return {"result": "invalid_session"}
+
+        if not verify_password(
+            recovery.current_password.get_secret_value(),
+            user["password_hash"],
+        ):
+
+            return {"result": "invalid_current_password"}
+
+        return _create_password_recovery_challenge(
+            connection=connection,
+            user_id=user["id_number"],
+            email=user["email"],
+            purpose="change_password",
+            ip_address=normalized_ip,
+        )
+
+
+# ==========================================
+# PASSWORD RECOVERY CHALLENGE VALIDATION
+# ==========================================
+
+def _get_active_recovery_challenge(
+    connection: Connection,
+    challenge_token: str,
+    ip_address: str,
+) -> dict:
+
+    try:
+        token_hash = hash_recovery_token(
+            challenge_token
+        )
+    except (ValueError, TypeError):
+        return {"result": "invalid_recovery"}
+
+    normalized_ip = normalize_ip_address(
+        ip_address
+    )
+
+    acquire_ip_transaction_lock(
+        connection,
+        normalized_ip,
+    )
+
+    if get_ip_block_status(
+        connection,
+        normalized_ip,
+    )["is_blocked"]:
+
+        return {"result": "ip_blocked"}
+
+    owner = connection.execute(
+        text("""
+            SELECT user_id
+            FROM public.password_recovery_challenges
+            WHERE challenge_token_hash = :token_hash
+        """),
+        {"token_hash": token_hash},
+    ).mappings().one_or_none()
+
+    if owner is None:
+        return {"result": "invalid_recovery"}
+
+    user = connection.execute(
+        text("""
+            SELECT id_number, email, is_verified
+            FROM public.users
+            WHERE id_number = :user_id
+            FOR UPDATE
+        """),
+        {"user_id": owner["user_id"]},
+    ).mappings().one_or_none()
+
+    if user is None or not user["is_verified"]:
+        return {"result": "invalid_recovery"}
+
+    challenge = connection.execute(
+        text("""
+            SELECT *,
+                HOST(ip_address) AS source_ip
+            FROM public.password_recovery_challenges
+            WHERE challenge_token_hash = :token_hash
+            FOR UPDATE
+        """),
+        {"token_hash": token_hash},
+    ).mappings().one_or_none()
+
+    if challenge is None:
+        return {"result": "invalid_recovery"}
+
+    if (
+        challenge["completed_at"] is not None
+        or challenge["invalidated_at"] is not None
+    ):
+        return {"result": "invalid_recovery"}
+
+    if normalize_ip_address(
+        challenge["source_ip"]
+    ) != normalized_ip:
+
+        return {"result": "invalid_recovery"}
+
+    current_time = connection.execute(
+        text("SELECT clock_timestamp()")
+    ).scalar_one()
+
+    if current_time >= challenge["expires_at"]:
+
+        connection.execute(
+            text("""
+                UPDATE public.password_recovery_challenges
+                SET invalidated_at = :current_time
+                WHERE recovery_id = :recovery_id
+            """),
+            {
+                "recovery_id": challenge["recovery_id"],
+                "current_time": current_time,
+            },
+        )
+
+        return {"result": "recovery_expired"}
+
+    return {
+        "result": "recovery_valid",
+        "challenge": dict(challenge),
+        "user": dict(user),
+        "current_time": current_time,
+    }
+
+
+# ==========================================
+# PASSWORD RECOVERY OTP VERIFICATION
+# ==========================================
+
+def verify_password_recovery_otp(
+    challenge_token: str,
+    otp: str,
+    ip_address: str,
+) -> dict:
+
+    normalized_ip = normalize_ip_address(
+        ip_address
+    )
+
+    with engine.begin() as connection:
+
+        result = _get_active_recovery_challenge(
+            connection,
+            challenge_token,
+            normalized_ip,
+        )
+
+        if result["result"] != "recovery_valid":
+            return result
+
+        challenge = result["challenge"]
+        current_time = result["current_time"]
+
+        if challenge["otp_verified_at"] is not None:
+            return {"result": "otp_already_verified"}
+
+        if (
+            challenge["otp_attempt_count"]
+            >= OTP_MAX_ATTEMPTS
+        ):
+            return {"result": "otp_attempts_exceeded"}
+
+        if current_time >= challenge["otp_expires_at"]:
+            return {"result": "otp_expired"}
+
+        if not verify_otp(
+            otp,
+            challenge["otp_hash"],
+            OTP_SECRET_KEY,
+        ):
+
+            attempts = (
+                challenge["otp_attempt_count"] + 1
+            )
+
+            connection.execute(
+                text("""
+                    UPDATE public.password_recovery_challenges
+                    SET otp_attempt_count = :attempts
+                    WHERE recovery_id = :recovery_id
+                """),
+                {
+                    "attempts": attempts,
+                    "recovery_id": challenge["recovery_id"],
+                },
+            )
+
+            if attempts >= OTP_MAX_ATTEMPTS:
+                return {
+                    "result": "otp_attempts_exceeded"
+                }
+
+            return {
+                "result": "invalid_otp",
+                "remaining_attempts": (
+                    OTP_MAX_ATTEMPTS - attempts
+                ),
+            }
+
+        questions = connection.execute(
+            text("""
+                SELECT
+                    q.question_id,
+                    q.question_text
+                FROM public.user_security_answers AS a
+                JOIN public.security_questions AS q
+                    ON q.question_id = a.question_id
+                WHERE a.user_id = :user_id
+                ORDER BY q.question_id
+            """),
+            {"user_id": challenge["user_id"]},
+        ).mappings().all()
+
+        if len(questions) != 3:
+            return {"result": "recovery_unavailable"}
+
+        connection.execute(
+            text("""
+                UPDATE public.password_recovery_challenges
+                SET otp_verified_at = :current_time
+                WHERE recovery_id = :recovery_id
+            """),
+            {
+                "current_time": current_time,
+                "recovery_id": challenge["recovery_id"],
+            },
+        )
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    'PASSWORD_RECOVERY_OTP_VERIFIED',
+                    'Password recovery OTP verified.',
+                    'success',
+                    CAST(:ip_address AS inet),
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": challenge["user_id"],
+                "ip_address": normalized_ip,
+            },
+        )
+
+        return {
+            "result": "security_answers_required",
+            "security_questions": [
+                dict(question)
+                for question in questions
+            ],
+        }
+
+
+# ==========================================
+# PASSWORD RECOVERY OTP RESEND
+# ==========================================
+
+def resend_password_recovery_otp(
+    challenge_token: str,
+    ip_address: str,
+) -> dict:
+
+    normalized_ip = normalize_ip_address(
+        ip_address
+    )
+
+    with engine.begin() as connection:
+
+        result = _get_active_recovery_challenge(
+            connection,
+            challenge_token,
+            normalized_ip,
+        )
+
+        if result["result"] != "recovery_valid":
+            return result
+
+        challenge = result["challenge"]
+        user = result["user"]
+        current_time = result["current_time"]
+
+        # Prevent resending after OTP verification.
+
+        if challenge["otp_verified_at"] is not None:
+            return {"result": "otp_already_verified"}
+
+        # Prevent bypassing the OTP attempt limit.
+
+        if (
+            challenge["otp_attempt_count"]
+            >= OTP_MAX_ATTEMPTS
+        ):
+            return {"result": "otp_attempts_exceeded"}
+
+        # Enforce the maximum resend count.
+
+        if (
+            challenge["otp_resend_count"]
+            >= OTP_MAX_RESENDS
+        ):
+            return {"result": "resend_limit_reached"}
+
+        # Enforce the resend cooldown.
+
+        elapsed = (
+            current_time
+            - challenge["otp_last_sent_at"]
+        ).total_seconds()
+
+        if elapsed < OTP_RESEND_COOLDOWN_SECONDS:
+
+            return {
+                "result": "recovery_cooldown",
+                "remaining_seconds": ceil(
+                    OTP_RESEND_COOLDOWN_SECONDS
+                    - elapsed
+                ),
+            }
+
+        # Preserve the absolute challenge expiration.
+
+        otp_expires_at = (
+            current_time
+            + timedelta(minutes=OTP_EXPIRY_MINUTES)
+        )
+
+        if otp_expires_at > challenge["expires_at"]:
+
+            return {
+                "result": "recovery_restart_required"
+            }
+
+        # Generate a replacement OTP.
+
+        otp = generate_otp()
+
+        otp_hash = hash_otp(
+            otp,
+            OTP_SECRET_KEY,
+        )
+
+        resend_count = (
+            challenge["otp_resend_count"] + 1
+        )
+
+        # Replace the previous OTP without resetting
+        # the accumulated failed verification attempts.
+
+        connection.execute(
+            text("""
+                UPDATE public.password_recovery_challenges
+                SET
+                    otp_hash = :otp_hash,
+                    otp_expires_at = :otp_expires_at,
+                    otp_resend_count = :resend_count,
+                    otp_last_sent_at = :current_time
+                WHERE recovery_id = :recovery_id
+            """),
+            {
+                "otp_hash": otp_hash,
+                "otp_expires_at": otp_expires_at,
+                "resend_count": resend_count,
+                "current_time": current_time,
+                "recovery_id": challenge["recovery_id"],
+            },
+        )
+
+        # Record the resend without exposing secrets.
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    'PASSWORD_RECOVERY_OTP_RESENT',
+                    'Password recovery OTP replaced.',
+                    'success',
+                    CAST(:ip_address AS inet),
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": challenge["user_id"],
+                "ip_address": normalized_ip,
+            },
+        )
+
+        # Internal result for the email service.
+        # Never return the plaintext OTP publicly.
+
+        return {
+            "result": "recovery_otp_resent",
+            "recipient_email": user["email"],
+            "otp": otp,
+            "purpose": challenge["purpose"],
+            "otp_expiry_seconds": (
+                OTP_EXPIRY_MINUTES * 60
+            ),
+            "remaining_resends": (
+                OTP_MAX_RESENDS - resend_count
+            ),
+        }
+
+
+# ==========================================
+# PASSWORD RECOVERY SECURITY ANSWER VERIFICATION
+# ==========================================
+
+def verify_password_recovery_answers(
+    challenge_token: str,
+    answers: dict[int, str],
+    ip_address: str,
+) -> dict:
+
+    normalized_ip = normalize_ip_address(
+        ip_address
+    )
+
+    with engine.begin() as connection:
+
+        result = _get_active_recovery_challenge(
+            connection,
+            challenge_token,
+            normalized_ip,
+        )
+
+        if result["result"] != "recovery_valid":
+            return result
+
+        challenge = result["challenge"]
+
+        # Require successful email OTP verification.
+
+        if challenge["otp_verified_at"] is None:
+            return {"result": "otp_verification_required"}
+
+        # Prevent repeated answer verification.
+
+        if challenge["answers_verified_at"] is not None:
+            return {"result": "password_reset_required"}
+
+        # Enforce the maximum failed attempts.
+
+        if (
+            challenge["answer_attempt_count"]
+            >= PASSWORD_RECOVERY_MAX_ANSWER_ATTEMPTS
+        ):
+            return {
+                "result": "answer_attempts_exceeded"
+            }
+
+        # Retrieve the user's registered answer hashes.
+
+        stored_answers = connection.execute(
+            text("""
+                SELECT
+                    question_id,
+                    answer_hash
+                FROM public.user_security_answers
+                WHERE user_id = :user_id
+                ORDER BY question_id
+            """),
+            {"user_id": challenge["user_id"]},
+        ).mappings().all()
+
+        if len(stored_answers) != 3:
+            return {"result": "recovery_unavailable"}
+
+        expected_ids = {
+            row["question_id"]
+            for row in stored_answers
+        }
+
+        # Require exactly the three registered questions.
+
+        valid_answers = (
+            isinstance(answers, dict)
+            and len(answers) == 3
+            and set(answers.keys()) == expected_ids
+            and all(
+                isinstance(answer, str)
+                and bool(answer.strip())
+                and len(answer) <= 255
+                for answer in answers.values()
+            )
+        )
+
+        # Verify every answer without identifying
+        # which individual answer is incorrect.
+
+        if valid_answers:
+
+            verification_results = []
+
+            for row in stored_answers:
+
+                verification_results.append(
+                    verify_security_answer(
+                        answers[row["question_id"]],
+                        row["answer_hash"],
+                    )
+                )
+
+            valid_answers = all(
+                verification_results
+            )
+
+        # Recheck expiration after hash verification.
+
+        current_time = connection.execute(
+            text("SELECT clock_timestamp()")
+        ).scalar_one()
+
+        if current_time >= challenge["expires_at"]:
+
+            connection.execute(
+                text("""
+                    UPDATE public.password_recovery_challenges
+                    SET invalidated_at = :current_time
+                    WHERE recovery_id = :recovery_id
+                """),
+                {
+                    "current_time": current_time,
+                    "recovery_id": challenge["recovery_id"],
+                },
+            )
+
+            return {"result": "recovery_expired"}
+
+        # Handle incorrect security answers.
+
+        if not valid_answers:
+
+            attempts = (
+                challenge["answer_attempt_count"] + 1
+            )
+
+            exhausted = (
+                attempts
+                >= PASSWORD_RECOVERY_MAX_ANSWER_ATTEMPTS
+            )
+
+            connection.execute(
+                text("""
+                    UPDATE public.password_recovery_challenges
+                    SET
+                        answer_attempt_count = :attempts,
+                        invalidated_at = :invalidated_at
+                    WHERE recovery_id = :recovery_id
+                """),
+                {
+                    "attempts": attempts,
+                    "invalidated_at": (
+                        current_time if exhausted else None
+                    ),
+                    "recovery_id": challenge["recovery_id"],
+                },
+            )
+
+            connection.execute(
+                text("""
+                    INSERT INTO public.activity_logs (
+                        user_id,
+                        event_type,
+                        event_description,
+                        event_status,
+                        ip_address,
+                        created_at
+                    )
+                    VALUES (
+                        :user_id,
+                        'PASSWORD_RECOVERY_ANSWERS_FAILED',
+                        :description,
+                        'failure',
+                        CAST(:ip_address AS inet),
+                        clock_timestamp()
+                    )
+                """),
+                {
+                    "user_id": challenge["user_id"],
+                    "description": (
+                        f"Security answer verification failed. "
+                        f"Attempt {attempts}."
+                    ),
+                    "ip_address": normalized_ip,
+                },
+            )
+
+            if exhausted:
+                return {
+                    "result": "answer_attempts_exceeded",
+                    "remaining_attempts": 0,
+                }
+
+            return {
+                "result": "invalid_security_answers",
+                "remaining_attempts": (
+                    PASSWORD_RECOVERY_MAX_ANSWER_ATTEMPTS
+                    - attempts
+                ),
+            }
+
+        # Mark all three answers as verified.
+
+        connection.execute(
+            text("""
+                UPDATE public.password_recovery_challenges
+                SET answers_verified_at = :current_time
+                WHERE recovery_id = :recovery_id
+            """),
+            {
+                "current_time": current_time,
+                "recovery_id": challenge["recovery_id"],
+            },
+        )
+
+        # Record successful verification.
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    'PASSWORD_RECOVERY_ANSWERS_VERIFIED',
+                    'All registered security answers verified.',
+                    'success',
+                    CAST(:ip_address AS inet),
+                    clock_timestamp()
+                )
+            """),
+            {
+                "user_id": challenge["user_id"],
+                "ip_address": normalized_ip,
+            },
+        )
+
+        return {
+            "result": "password_reset_required"
+        }
+
+
+# ==========================================
+# PASSWORD HISTORY VALIDATION
+# ==========================================
+
+def _is_password_reused(
+    connection: Connection,
+    user_id: str,
+    new_password: str,
+) -> bool:
+
+    current_hash = connection.execute(
+        text("""
+            SELECT password_hash
+            FROM public.users
+            WHERE id_number = :user_id
+            FOR UPDATE
+        """),
+        {"user_id": user_id},
+    ).scalar_one()
+
+    if verify_password(new_password, current_hash):
+        return True
+
+    previous_hashes = connection.execute(
+        text("""
+            SELECT password_hash
+            FROM public.password_history
+            WHERE user_id = :user_id
+            ORDER BY created_at DESC
+            LIMIT :history_limit
+        """),
+        {
+            "user_id": user_id,
+            "history_limit": PASSWORD_HISTORY_LIMIT,
+        },
+    ).scalars().all()
+
+    for previous_hash in previous_hashes:
+
+        if previous_hash == current_hash:
+            continue
+
+        if verify_password(
+            new_password,
+            previous_hash,
+        ):
+            return True
+
+    return False
+
+
+# ==========================================
+# COMPLETE PASSWORD RECOVERY
+# ==========================================
+
+def complete_password_recovery(
+    recovery: PasswordRecoveryCompletionSchema,
+    ip_address: str,
+    user_agent: str | None = None,
+) -> dict:
+
+    normalized_ip = normalize_ip_address(
+        ip_address
+    )
+
+    challenge_token = (
+        recovery.challenge_token.get_secret_value()
+    )
+
+    new_password = (
+        recovery.new_password.get_secret_value()
+    )
+
+    safe_user_agent = (
+        user_agent.replace("\x00", "")[:512]
+        if user_agent
+        else None
+    )
+
+    with engine.begin() as connection:
+
+        # 1. Validate and lock recovery challenge
+
+        recovery_status = (
+            _get_active_recovery_challenge(
+                connection=connection,
+                challenge_token=challenge_token,
+                ip_address=normalized_ip,
+            )
+        )
+
+        if recovery_status["result"] != "recovery_valid":
+
+            return {
+                "result": recovery_status["result"]
+            }
+
+        challenge = recovery_status["challenge"]
+
+        user_id = challenge["user_id"]
+
+        # 2. Require completed OTP verification
+
+        if challenge["otp_verified_at"] is None:
+
+            return {
+                "result": "otp_verification_required"
+            }
+
+        # 3. Require completed security answers
+
+        if challenge["answers_verified_at"] is None:
+
+            return {
+                "result": "security_answers_required"
+            }
+
+        # 4. Prevent password reuse
+
+        if _is_password_reused(
+            connection=connection,
+            user_id=user_id,
+            new_password=new_password,
+        ):
+
+            return {
+                "result": "password_reused"
+            }
+
+        # 5. Generate secure password hash
+
+        new_password_hash = hash_password(
+            new_password
+        )
+
+        current_time = connection.execute(
+            text("SELECT clock_timestamp()")
+        ).scalar_one()
+
+        # Recheck expiry after expensive hashing
+
+        if current_time >= challenge["expires_at"]:
+
+            connection.execute(
+                text("""
+                    UPDATE public.password_recovery_challenges
+                    SET invalidated_at = :current_time
+                    WHERE recovery_id = :recovery_id
+                """),
+                {
+                    "current_time": current_time,
+                    "recovery_id": challenge["recovery_id"],
+                },
+            )
+
+            return {
+                "result": "recovery_expired"
+            }
+
+        # 6. Replace current password
+
+        connection.execute(
+            text("""
+                UPDATE public.users
+                SET
+                    password_hash = :password_hash,
+                    updated_at = :current_time
+                WHERE id_number = :user_id
+            """),
+            {
+                "password_hash": new_password_hash,
+                "current_time": current_time,
+                "user_id": user_id,
+            },
+        )
+
+        # 7. Insert new password history
+
+        connection.execute(
+            text("""
+                INSERT INTO public.password_history (
+                    user_id,
+                    password_hash,
+                    created_at
+                )
+                VALUES (
+                    :user_id,
+                    :password_hash,
+                    :current_time
+                )
+            """),
+            {
+                "user_id": user_id,
+                "password_hash": new_password_hash,
+                "current_time": current_time,
+            },
+        )
+
+        # 8. Reset account lockout
+
+        reset_account_lockout(
+            connection=connection,
+            user_id=user_id,
+            ip_address=normalized_ip,
+            user_agent=safe_user_agent,
+        )
+
+        # 9. Revoke all existing sessions
+
+        connection.execute(
+            text("""
+                UPDATE public.user_sessions
+                SET
+                    is_active = FALSE,
+                    revoked_at = :current_time
+                WHERE user_id = :user_id
+                    AND is_active = TRUE
+            """),
+            {
+                "user_id": user_id,
+                "current_time": current_time,
+            },
+        )
+
+        # 10. Invalidate pending login OTPs
+
+        connection.execute(
+            text("""
+                UPDATE public.email_otps
+                SET used_at = :current_time
+                WHERE user_id = :user_id
+                    AND purpose = 'login'
+                    AND used_at IS NULL
+            """),
+            {
+                "user_id": user_id,
+                "current_time": current_time,
+            },
+        )
+
+        # 11. Invalidate other recovery challenges
+
+        connection.execute(
+            text("""
+                UPDATE public.password_recovery_challenges
+                SET invalidated_at = :current_time
+                WHERE user_id = :user_id
+                    AND recovery_id <> :recovery_id
+                    AND completed_at IS NULL
+                    AND invalidated_at IS NULL
+            """),
+            {
+                "user_id": user_id,
+                "recovery_id": challenge["recovery_id"],
+                "current_time": current_time,
+            },
+        )
+
+        # 12. Mark recovery challenge as completed
+
+        connection.execute(
+            text("""
+                UPDATE public.password_recovery_challenges
+                SET completed_at = :current_time
+                WHERE recovery_id = :recovery_id
+            """),
+            {
+                "recovery_id": challenge["recovery_id"],
+                "current_time": current_time,
+            },
+        )
+
+        # 13. Record successful password replacement
+
+        event_type = (
+            "PASSWORD_CHANGED"
+            if challenge["purpose"] == "change_password"
+            else "PASSWORD_RESET"
+        )
+
+        connection.execute(
+            text("""
+                INSERT INTO public.activity_logs (
+                    user_id,
+                    event_type,
+                    event_description,
+                    event_status,
+                    ip_address,
+                    user_agent
+                )
+                VALUES (
+                    :user_id,
+                    :event_type,
+                    :event_description,
+                    'success',
+                    CAST(:ip_address AS inet),
+                    :user_agent
+                )
+            """),
+            {
+                "user_id": user_id,
+                "event_type": event_type,
+                "event_description": (
+                    "Password updated successfully. "
+                    "Existing sessions and pending "
+                    "authentication challenges revoked."
+                ),
+                "ip_address": normalized_ip,
+                "user_agent": safe_user_agent,
+            },
+        )
+
+        return {
+            "result": "password_reset_success",
+            "purpose": challenge["purpose"],
+            "message": (
+                "Password updated successfully. "
+                "Please log in using your new password."
+            ),
+            "reauthentication_required": True,
         }

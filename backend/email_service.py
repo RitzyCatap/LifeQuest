@@ -440,3 +440,133 @@ Please do not reply to this email.
         ValueError,
     ):
         return False
+
+
+# ==========================================
+# PASSWORD RECOVERY OTP EMAIL
+# ==========================================
+
+def send_password_recovery_otp(
+    recipient_email: str,
+    otp: str,
+    purpose: str,
+) -> bool:
+
+    if purpose not in (
+        "forgot_password",
+        "change_password",
+    ):
+        return False
+
+    if not isinstance(recipient_email, str):
+        return False
+
+    recipient_email = recipient_email.strip()
+
+    if not recipient_email or len(recipient_email) > 100:
+        return False
+
+    if not re.fullmatch(
+        r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+",
+        recipient_email,
+    ):
+        return False
+
+    if not isinstance(otp, str):
+        return False
+
+    if not re.fullmatch(r"[0-9]{6}", otp):
+        return False
+
+    action = (
+        "Password Reset"
+        if purpose == "forgot_password"
+        else "Password Change"
+    )
+
+    try:
+
+        message = EmailMessage()
+
+        message["Subject"] = (
+            f"LifeQuest - {action} Verification"
+        )
+
+        message["From"] = formataddr(
+            (
+                SMTP_SENDER_NAME,
+                SMTP_USERNAME,
+            )
+        )
+
+        message["To"] = recipient_email
+
+        message.set_content(
+            f"""LifeQuest {action} Verification
+
+A password-related request has been made
+on your LifeQuest account.
+
+Your verification code is:
+
+{otp}
+
+This code is valid for up to
+{OTP_EXPIRY_MINUTES} minutes.
+
+Enter this code on the LifeQuest
+verification page to continue.
+
+You will also need to answer your
+registered authentication questions.
+
+Do not share this code with anyone.
+
+If you did not request this action,
+ignore this email and review your
+account security.
+
+Best regards,
+The LifeQuest Security Team
+
+This is an automated security notification.
+Please do not reply to this email.
+"""
+        )
+
+        ssl_context = ssl.create_default_context()
+
+        with smtplib.SMTP(
+            SMTP_HOST,
+            SMTP_PORT,
+            timeout=SMTP_TIMEOUT_SECONDS,
+        ) as server:
+
+            server.ehlo()
+
+            server.starttls(
+                context=ssl_context,
+            )
+
+            server.ehlo()
+
+            server.login(
+                SMTP_USERNAME,
+                SMTP_PASSWORD,
+            )
+
+            refused_recipients = (
+                server.send_message(message)
+            )
+
+            if refused_recipients:
+                return False
+
+        return True
+
+    except (
+        smtplib.SMTPException,
+        OSError,
+        ValueError,
+    ):
+        return False
