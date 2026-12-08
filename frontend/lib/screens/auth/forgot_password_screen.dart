@@ -18,6 +18,7 @@ class ForgotPasswordScreen extends StatefulWidget {
 
 class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
   final _formKey = GlobalKey<FormState>();
+  final _scrollController = ScrollController();
 
   final _email = TextEditingController();
   final _otp = TextEditingController();
@@ -89,6 +90,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
   @override
   void dispose() {
     _timer?.cancel();
+    _scrollController.dispose();
 
     _email.dispose();
     _otp.dispose();
@@ -113,6 +115,13 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     return '$minutes:$remaining';
   }
 
+  void _scrollToTop() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      _scrollController.jumpTo(0);
+    });
+  }
+
   void _notice(String message, {bool error = false}) {
     if (!mounted) return;
 
@@ -120,6 +129,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
       _message = message;
       _isError = error;
     });
+    _scrollToTop();
   }
 
   void _clearSensitiveFields() {
@@ -150,6 +160,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
       _showPassword = false;
       _showConfirmPassword = false;
     });
+    _scrollToTop();
   }
 
   void _handleApiError(ApiException error) {
@@ -431,6 +442,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
         _step = 4;
         _message = '';
       });
+      _scrollToTop();
     });
   }
 
@@ -486,8 +498,12 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
   }) {
     return SizedBox(
       width: double.infinity,
-      height: 46,
-      child: ElevatedButton(
+      height: 52,
+      child: FilledButton(
+        style: FilledButton.styleFrom(
+          disabledBackgroundColor: AppTheme.border,
+          disabledForegroundColor: AppTheme.muted,
+        ),
         onPressed: _busy || disabled || _restartRequired ? null : action,
         child: _busy
             ? const SizedBox(
@@ -695,7 +711,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
 
     return Container(
       width: double.infinity,
-      margin: const EdgeInsets.only(top: 16),
+      margin: const EdgeInsets.only(bottom: 20),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.10),
@@ -713,150 +729,178 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
   Widget build(BuildContext context) {
     return PopScope(
       canPop: !_busy,
-      child: Scaffold(
-        appBar: AppBar(title: const Text('LifeQuest')),
-
-        body: LayoutBuilder(
-          builder: (context, constraints) {
-            return SingleChildScrollView(
-              padding: const EdgeInsets.all(24),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  minHeight: constraints.maxHeight > 48
-                      ? constraints.maxHeight - 48
-                      : 0,
+      child: Theme(
+        data: Theme.of(context).copyWith(
+          textButtonTheme: TextButtonThemeData(
+            style: ButtonStyle(
+              foregroundColor: WidgetStateProperty.resolveWith<Color>(
+                (states) => states.contains(WidgetState.disabled)
+                    ? AppTheme.muted
+                    : AppTheme.gold,
+              ),
+              overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+              textStyle: WidgetStateProperty.resolveWith<TextStyle>(
+                (states) => TextStyle(
+                  fontWeight: FontWeight.w500,
+                  decoration:
+                      states.contains(WidgetState.hovered) &&
+                          !states.contains(WidgetState.disabled)
+                      ? TextDecoration.underline
+                      : TextDecoration.none,
                 ),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 480),
-                    child: Card(
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(22),
-                        side: const BorderSide(color: AppTheme.border),
-                      ),
+              ),
+            ),
+          ),
+        ),
+        child: Scaffold(
+          appBar: AppBar(title: const Text('LifeQuest')),
 
-                      child: Padding(
-                        padding: const EdgeInsets.all(28),
-                        child: Form(
-                          key: _formKey,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                _icons[_step],
-                                size: 52,
-                                color: _step == 4
-                                    ? AppTheme.success
-                                    : const Color(0xFFFBBF24),
-                              ),
+          body: LayoutBuilder(
+            builder: (context, constraints) {
+              return SingleChildScrollView(
+                controller: _scrollController,
+                padding: const EdgeInsets.all(24),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minHeight: constraints.maxHeight > 48
+                        ? constraints.maxHeight - 48
+                        : 0,
+                  ),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 480),
+                      child: Card(
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(22),
+                          side: const BorderSide(color: AppTheme.border),
+                        ),
 
-                              const SizedBox(height: 20),
-
-                              Text(
-                                _titles[_step],
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  fontSize: 25,
-                                  fontWeight: FontWeight.bold,
+                        child: Padding(
+                          padding: const EdgeInsets.all(28),
+                          child: Form(
+                            key: _formKey,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _icons[_step],
+                                  size: 52,
+                                  color: _step == 4
+                                      ? AppTheme.success
+                                      : const Color(0xFFFBBF24),
                                 ),
-                              ),
 
-                              const SizedBox(height: 10),
+                                const SizedBox(height: 20),
 
-                              Text(
-                                _descriptions[_step],
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(color: AppTheme.muted),
-                              ),
+                                Text(
+                                  _titles[_step],
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 25,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
 
-                              const SizedBox(height: 22),
+                                const SizedBox(height: 10),
 
-                              if (_step < 4) ...[
-                                Row(
-                                  children: List.generate(
-                                    4,
-                                    (index) => Expanded(
-                                      child: Container(
-                                        height: 5,
-                                        margin: const EdgeInsets.symmetric(
-                                          horizontal: 3,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: index <= _step
-                                              ? const Color(0xFF8B5CF6)
-                                              : AppTheme.border,
-                                          borderRadius: BorderRadius.circular(
-                                            8,
+                                Text(
+                                  _descriptions[_step],
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(color: AppTheme.muted),
+                                ),
+
+                                const SizedBox(height: 22),
+
+                                if (_step < 4) ...[
+                                  Row(
+                                    children: List.generate(
+                                      4,
+                                      (index) => Expanded(
+                                        child: Container(
+                                          height: 5,
+                                          margin: const EdgeInsets.symmetric(
+                                            horizontal: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: index <= _step
+                                                ? const Color(0xFF8B5CF6)
+                                                : AppTheme.border,
+                                            borderRadius: BorderRadius.circular(
+                                              8,
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                ),
 
-                                const SizedBox(height: 8),
+                                  const SizedBox(height: 8),
 
-                                Text(
-                                  'Step ${_step + 1} of 4',
-                                  style: const TextStyle(
-                                    color: AppTheme.muted,
-                                    fontSize: 12,
-                                  ),
-                                ),
-
-                                const SizedBox(height: 24),
-                              ],
-
-                              _stageContent(),
-
-                              if (_message.isNotEmpty) _messageBox(),
-
-                              if (_step > 0 && _step < 4)
-                                TextButton(
-                                  onPressed: _busy ? null : _restart,
-                                  child: const Text(
-                                    'Restart Password Recovery',
-                                  ),
-                                ),
-
-                              if (_step < 4)
-                                TextButton(
-                                  onPressed: _busy
-                                      ? null
-                                      : () => Navigator.of(context).pop(false),
-                                  child: const Text('Back to Login'),
-                                ),
-
-                              const SizedBox(height: 8),
-
-                              const Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(
-                                    Icons.shield_outlined,
-                                    size: 16,
-                                    color: AppTheme.success,
-                                  ),
-                                  SizedBox(width: 8),
                                   Text(
-                                    'Your adventure. Your privacy.',
-                                    style: TextStyle(
+                                    'Step ${_step + 1} of 4',
+                                    style: const TextStyle(
                                       color: AppTheme.muted,
                                       fontSize: 12,
                                     ),
                                   ),
+
+                                  const SizedBox(height: 24),
                                 ],
-                              ),
-                            ],
+
+                                if (_message.isNotEmpty) _messageBox(),
+
+                                _stageContent(),
+
+                                const SizedBox(height: 12),
+
+                                if (_step > 0 && _step < 4)
+                                  TextButton(
+                                    onPressed: _busy ? null : _restart,
+                                    child: const Text(
+                                      'Restart Password Recovery',
+                                    ),
+                                  ),
+
+                                if (_step < 4)
+                                  TextButton(
+                                    onPressed: _busy
+                                        ? null
+                                        : () =>
+                                              Navigator.of(context).pop(false),
+                                    child: const Text('Back to Login'),
+                                  ),
+
+                                const SizedBox(height: 8),
+
+                                const Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      Icons.shield_outlined,
+                                      size: 16,
+                                      color: AppTheme.success,
+                                    ),
+                                    SizedBox(width: 8),
+                                    Text(
+                                      'Your adventure. Your privacy.',
+                                      style: TextStyle(
+                                        color: AppTheme.muted,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         ),
       ),
     );
