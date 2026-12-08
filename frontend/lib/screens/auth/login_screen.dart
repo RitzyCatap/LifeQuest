@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
 import '../../services/api_service.dart';
+import 'forgot_password_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -377,13 +378,66 @@ class _LoginScreenState extends State<LoginScreen> {
                             ),
                           ),
                           if (_showForgotPassword)
-                            const Padding(
-                              padding: EdgeInsets.all(12),
-                              child: Text(
-                                'Password recovery is available.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(color: AppTheme.gold),
+                            TextButton(
+                              style: ButtonStyle(
+                                backgroundColor: const WidgetStatePropertyAll(
+                                  Colors.transparent,
+                                ),
+                                overlayColor: const WidgetStatePropertyAll(
+                                  Colors.transparent,
+                                ),
+                                shadowColor: const WidgetStatePropertyAll(
+                                  Colors.transparent,
+                                ),
+                                elevation: const WidgetStatePropertyAll(0.0),
+                                foregroundColor: const WidgetStatePropertyAll(
+                                  AppTheme.gold,
+                                ),
+                                mouseCursor:
+                                    WidgetStateProperty.resolveWith<
+                                      MouseCursor
+                                    >((states) {
+                                      if (states.contains(
+                                        WidgetState.disabled,
+                                      )) {
+                                        return SystemMouseCursors.basic;
+                                      }
+
+                                      return SystemMouseCursors.click;
+                                    }),
+                                textStyle:
+                                    WidgetStateProperty.resolveWith<TextStyle>((
+                                      states,
+                                    ) {
+                                      final underline =
+                                          states.contains(
+                                            WidgetState.hovered,
+                                          ) ||
+                                          states.contains(WidgetState.focused);
+
+                                      return TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w500,
+                                        decoration: underline
+                                            ? TextDecoration.underline
+                                            : TextDecoration.none,
+                                        decorationColor: AppTheme.gold,
+                                      );
+                                    }),
                               ),
+                              onPressed: _busy
+                                  ? null
+                                  : () {
+                                      _password.clear();
+                                      setState(() => _obscure = true);
+                                      Navigator.of(context).push(
+                                        MaterialPageRoute(
+                                          builder: (_) =>
+                                              const ForgotPasswordScreen(),
+                                        ),
+                                      );
+                                    },
+                              child: const Text('Forgot Password?'),
                             ),
                         ] else ...[
                           TextFormField(
