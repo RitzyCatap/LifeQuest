@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/app_theme.dart';
+import '../../core/registration_validators.dart';
 import '../../services/api_service.dart';
 import '../../widgets/password_strength.dart';
 import '../../widgets/captcha_widget.dart';
@@ -13,7 +14,8 @@ class RegistrationScreen extends StatefulWidget {
 }
 
 class _RegistrationScreenState extends State<RegistrationScreen> {
-  final _form = GlobalKey<FormState>();
+  GlobalKey<FormState> _form = GlobalKey<FormState>();
+  final Map<String, String> _serverErrors = {};
 
   final Map<String, TextEditingController> _fields = {
     for (final key in [
@@ -177,10 +179,16 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
             maxLength: maxLength,
             maxLines: lines,
             keyboardType: keyboard,
-            onChanged: (_) => setState(() {}),
+            autovalidateMode: AutovalidateMode.onUserInteraction,
+            onChanged: (_) => setState(() {
+              _serverErrors.remove(key);
+              if (key == 'password') _serverErrors.remove('confirm_password');
+            }),
             decoration: InputDecoration(
               hintText: hint ?? 'Enter $label',
               suffixIcon: suffix,
+              errorText: _serverErrors[key],
+              errorMaxLines: 4,
               hintStyle: const TextStyle(color: AppTheme.muted),
             ),
             validator: (input) {
@@ -190,9 +198,9 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                 return '$label is required.';
               }
 
-              if (!required && text.isEmpty) return null;
+              if (!required && text.isEmpty) return _serverErrors[key];
 
-              return validate?.call(text);
+              return validate?.call(text) ?? _serverErrors[key];
             },
           ),
         ],
@@ -215,9 +223,11 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
             controller: _fields[key],
             readOnly: true,
             enabled: !_busy,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
+              errorText: _serverErrors[key],
+              errorMaxLines: 4,
               hintText: 'YYYY-MM-DD',
-              suffixIcon: Icon(Icons.calendar_month),
+              suffixIcon: const Icon(Icons.calendar_month),
             ),
             onTap: () async {
               final now = DateTime.now();
@@ -250,6 +260,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
               );
               if (selected == null || !mounted) return;
               setState(() {
+                _serverErrors.remove(key);
                 _fields[key]!.text = selected
                     .toIso8601String()
                     .split('T')
@@ -259,9 +270,9 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
             validator: (input) {
               if (input == null || input.isEmpty) return '$label is required.';
               if (key == 'birth_date' && (_age ?? 0) < 18) {
-                return 'You must be at least 18 years old.';
+                return 'You must be at least 18 years old to register.';
               }
-              return null;
+              return _serverErrors[key];
             },
           ),
         ],
@@ -296,15 +307,20 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
             'ID Number',
             hint: 'e.g., 2024-1234',
             maxLength: 9,
-            validate: (text) => RegExp(r'^[0-9]{4}-[0-9]{4}$').hasMatch(text)
-                ? null
-                : 'ID Number must follow xxxx-xxxx.',
+            validate: RegistrationValidators.idNumber,
           ),
-          _field('first_name', 'First Name', hint: 'e.g., Juan', maxLength: 50),
+          _field(
+            'first_name',
+            'First Name',
+            hint: 'e.g., Juan',
+            maxLength: 50,
+            validate: RegistrationValidators.firstName,
+          ),
           _field(
             'middle_name',
             'Middle Name (Optional)',
             hint: 'e.g., Santos',
+            validate: RegistrationValidators.middleName,
             required: false,
             maxLength: 50,
           ),
@@ -312,12 +328,14 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
             'last_name',
             'Family Name',
             hint: 'e.g., Dela Cruz',
+            validate: RegistrationValidators.familyName,
             maxLength: 50,
           ),
           _field(
             'name_extension',
             'Name Extension (Optional)',
             hint: 'e.g., Jr., Sr., III',
+            validate: RegistrationValidators.nameExtension,
             required: false,
             maxLength: 50,
           ),
@@ -359,19 +377,48 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
 
       case 1:
         return [
-          _field('street', 'Purok / Street', maxLength: 50),
-          _field('barangay', 'Barangay'),
-          _field('city', 'Municipality / City'),
-          _field('province', 'Province'),
-          _field('country', 'Country', maxLength: 100),
+          _field(
+            'street',
+            'Purok / Street',
+            maxLength: 50,
+            hint: 'e.g., Purok 3',
+            validate: RegistrationValidators.street,
+          ),
+          _field(
+            'barangay',
+            'Barangay',
+            maxLength: 50,
+            hint: 'e.g., Carmen',
+            validate: RegistrationValidators.barangay,
+          ),
+          _field(
+            'city',
+            'Municipality / City',
+            maxLength: 50,
+            hint: 'e.g., Cagayan De Oro',
+            validate: RegistrationValidators.city,
+          ),
+          _field(
+            'province',
+            'Province',
+            maxLength: 50,
+            hint: 'e.g., Misamis Oriental',
+            validate: RegistrationValidators.province,
+          ),
+          _field(
+            'country',
+            'Country',
+            maxLength: 100,
+            hint: 'e.g., Philippines',
+            validate: RegistrationValidators.country,
+          ),
           _field(
             'zip_code',
             'ZIP Code',
             maxLength: 4,
             keyboard: TextInputType.number,
-            validate: (text) => RegExp(r'^[0-9]{4}$').hasMatch(text)
-                ? null
-                : 'ZIP Code must contain exactly 4 digits.',
+            hint: 'e.g., 9000',
+            validate: RegistrationValidators.zipCode,
           ),
         ];
 
@@ -434,19 +481,15 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
             'Email Address',
             maxLength: 100,
             keyboard: TextInputType.emailAddress,
-            validate: (text) =>
-                RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(text)
-                ? null
-                : 'Please enter a valid email address.',
+            hint: 'e.g., juan@example.com',
+            validate: RegistrationValidators.email,
           ),
           _field(
             'username',
             'Username',
             maxLength: 20,
-            validate: (text) =>
-                RegExp(r'^[A-Za-z][A-Za-z0-9]{5,19}$').hasMatch(text)
-                ? null
-                : 'Use 6–20 letters or numbers, starting with a letter.',
+            hint: 'e.g., Juan2026',
+            validate: RegistrationValidators.username,
           ),
           _field(
             'password',
@@ -459,9 +502,8 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                 _hidePassword ? Icons.visibility_off : Icons.visibility,
               ),
             ),
-            validate: (text) => PasswordStrength.isAcceptable(text)
-                ? null
-                : 'Password does not meet security requirements.',
+            hint: 'Create an 8–64 character password',
+            validate: RegistrationValidators.password,
           ),
           PasswordStrength(password: value('password')),
           const SizedBox(height: 20),
@@ -477,8 +519,9 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                 _hideConfirmation ? Icons.visibility_off : Icons.visibility,
               ),
             ),
+            hint: 'Enter the same password again',
             validate: (text) =>
-                text == value('password') ? null : 'Passwords do not match.',
+                RegistrationValidators.confirmPassword(text, value('password')),
           ),
           if (value('confirm_password').isNotEmpty)
             Text(
@@ -538,7 +581,14 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
               validator: (id) => id == null ? 'Select a question.' : null,
             ),
             const SizedBox(height: 12),
-            _field('answer_$i', 'Answer ${i + 1}', secret: true),
+            _field(
+              'answer_$i',
+              'Answer ${i + 1}',
+              secret: true,
+              maxLength: 50,
+              hint: 'Letters and spaces only',
+              validate: RegistrationValidators.securityAnswer,
+            ),
           ],
         ];
 
@@ -582,7 +632,9 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                 : (checked) {
                     setState(() => _privacyConsent = checked ?? false);
                   },
-            title: const Text('I have read and agree to the Privacy Notice.'),
+            title: const Text(
+              'I have read the Privacy Notice and agree to the collection and processing of my personal data in accordance with the Data Privacy Act of 2012 (RA 10173).',
+            ),
           ),
           const Text(
             'Terms of Use',
@@ -652,9 +704,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
             'Verification Code',
             maxLength: 6,
             keyboard: TextInputType.number,
-            validate: (text) => RegExp(r'^[0-9]{6}$').hasMatch(text)
-                ? null
-                : 'OTP must contain exactly 6 digits.',
+            validate: RegistrationValidators.otp,
           ),
           TextButton(
             onPressed: _busy ? null : _resendOtp,
@@ -707,21 +757,78 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     };
   }
 
-  void _apiError(ApiException error) {
-    final errors = error.data['errors'];
+  static const _fieldStages = <String, int>{
+    'id_number': 0,
+    'first_name': 0,
+    'middle_name': 0,
+    'last_name': 0,
+    'name_extension': 0,
+    'birth_date': 0,
+    'street': 1,
+    'barangay': 1,
+    'city': 1,
+    'province': 1,
+    'country': 1,
+    'zip_code': 1,
+    'monthly_income': 2,
+    'savings_goal': 2,
+    'target_savings_date': 2,
+    'main_motivation': 2,
+    'email': 3,
+    'username': 3,
+    'password': 3,
+    'confirm_password': 3,
+    'answer_0': 4,
+    'answer_1': 4,
+    'answer_2': 4,
+  };
 
-    if (errors is List && errors.isNotEmpty) {
-      _notify(
-        errors
-            .map((item) {
-              return '${item['field']}: ${item['message']}';
-            })
-            .join('\n'),
-        error: true,
-      );
-    } else {
-      _notify(error.message, error: true);
+  void _apiError(ApiException error) {
+    if (!mounted) return;
+    final errors = error.data['errors'];
+    final messages = <String>[];
+    final mapped = <String, String>{};
+    if (errors is List) {
+      for (final item in errors) {
+        if (item is! Map) continue;
+        var field = item['field']?.toString() ?? '';
+        final message = item['message']?.toString() ?? error.message;
+        if (message == 'Passwords do not match.') field = 'confirm_password';
+        final answer = RegExp(r'^security_answers\.(\d+)\.answer$')
+            .firstMatch(field);
+        if (answer != null) field = 'answer_${answer.group(1)}';
+        if (!_registered && _fieldStages.containsKey(field)) {
+          mapped[field] = message;
+        } else {
+          messages.add(message);
+        }
+      }
     }
+    if (!_registered && mapped.isEmpty) {
+      const duplicates = {
+        'This ID Number is already registered.': 'id_number',
+        'This email is already registered.': 'email',
+        'This username is already registered.': 'username',
+      };
+      final field = duplicates[error.message];
+      if (field != null) mapped[field] = error.message;
+    }
+    setState(() {
+      _serverErrors.addAll(mapped);
+      if (mapped.isNotEmpty) {
+        _form = GlobalKey<FormState>();
+        _step = mapped.keys
+            .map((key) => _fieldStages[key]!)
+            .reduce((a, b) => a < b ? a : b);
+        _message = [
+          'Please correct the highlighted fields.',
+          ...messages,
+        ].join('\n');
+      } else {
+        _message = messages.isEmpty ? error.message : messages.join('\n');
+      }
+      _isError = true;
+    });
   }
 
   Future<void> _register() async {
@@ -747,6 +854,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
 
       setState(() {
         _registered = true;
+        _form = GlobalKey<FormState>();
         _step = 6;
         _captchaToken = '';
         _fields['password']!.clear();
@@ -858,6 +966,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     }
 
     setState(() {
+      _form = GlobalKey<FormState>();
       _step++;
       _message = '';
     });
@@ -931,6 +1040,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                                     ? null
                                     : () {
                                         setState(() {
+                                          _form = GlobalKey<FormState>();
                                           _step--;
                                           _message = '';
                                           _captchaToken = '';
