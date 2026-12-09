@@ -1168,3 +1168,13 @@ REVOKE CREATE ON SCHEMA public FROM lifequest_app;
 GRANT USAGE ON SCHEMA public TO lifequest_app;
 
 COMMIT;
+
+
+BEGIN;
+
+ALTER TABLE public.users
+    ALTER COLUMN primary_goal_category DROP NOT NULL,
+    ALTER COLUMN savings_goal DROP NOT NULL,
+    ALTER COLUMN target_savings_date DROP NOT NULL;
+
+COMMIT;

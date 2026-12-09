@@ -1,3 +1,7 @@
+import '../user/user_dashboard_screen.dart';
+
+import '../admin/admin_dashboard_screen.dart';
+
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -641,6 +645,12 @@ class _SessionLandingScreenState extends State<SessionLandingScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_loading && _authorized && widget.isAdmin) {
+      return AdminDashboardScreen(onSessionEnded: _returnToLogin);
+    }
+    if (!_loading && _authorized && !widget.isAdmin) {
+      return UserDashboardScreen(onSessionEnded: _returnToLogin);
+    }
     return Scaffold(
       appBar: AppBar(title: const Text('LifeQuest')),
       body: Center(

@@ -260,19 +260,20 @@ class RegistrationSchema(BaseModel):
     confirm_password: SecretStr
 
     # LifeQuest-specific fields
+    # Completed during post-login onboarding
 
     primary_goal_category: Literal[
         "Academic",
         "Personal",
         "Financial",
         "Balanced",
-    ]
+    ] | None = None
 
     monthly_income: Decimal | None = None
 
-    savings_goal: Decimal
+    savings_goal: Decimal | None = None
 
-    target_savings_date: date
+    target_savings_date: date | None = None
 
     main_motivation: str | None = None
 
@@ -594,7 +595,10 @@ class RegistrationSchema(BaseModel):
 
     @field_validator("savings_goal")
     @classmethod
-    def validate_savings_goal(cls, value: Decimal) -> Decimal:
+    def validate_savings_goal(cls, value: Decimal | None) -> Decimal | None:
+
+        if value is None:
+            return None
 
         if not value.is_finite() or not (
             0 < value <= Decimal("10000000")
@@ -615,8 +619,11 @@ class RegistrationSchema(BaseModel):
     @classmethod
     def validate_target_savings_date(
         cls,
-        value: date,
-    ) -> date:
+        value: date | None,
+    ) -> date | None:
+
+        if value is None:
+            return None
 
         if value <= date.today():
             raise ValueError(

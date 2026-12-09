@@ -16,7 +16,6 @@ class RegistrationScreen extends StatefulWidget {
 class _RegistrationScreenState extends State<RegistrationScreen> {
   GlobalKey<FormState> _form = GlobalKey<FormState>();
   final Map<String, String> _serverErrors = {};
-
   final Map<String, TextEditingController> _fields = {
     for (final key in [
       'id_number',
@@ -35,10 +34,6 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
       'username',
       'password',
       'confirm_password',
-      'monthly_income',
-      'savings_goal',
-      'target_savings_date',
-      'main_motivation',
       'answer_0',
       'answer_1',
       'answer_2',
@@ -46,30 +41,24 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     ])
       key: TextEditingController(),
   };
-
   final _titles = [
     'Character Identity',
     'Home Territory',
-    'Choose Your Life Path',
     'Secure Your Account',
     'Guardian Questions',
     'Adventure Agreement',
     'Activate Your Character',
   ];
-
   final _icons = [
     Icons.person_outline,
     Icons.map_outlined,
-    Icons.flag_outlined,
     Icons.lock_outline,
     Icons.shield_outlined,
     Icons.description_outlined,
     Icons.mark_email_read_outlined,
   ];
-
   int _step = 0;
   int _captchaVersion = 0;
-
   bool _busy = false;
   bool _privacyConsent = false;
   bool _termsConsent = false;
@@ -79,7 +68,6 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
   bool _verified = false;
   bool _isError = false;
 
-  String _category = 'Balanced';
   String _captchaToken = '';
   String _message = '';
 
@@ -280,24 +268,6 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     );
   }
 
-  String? _moneyValidator(String text, {bool savings = false}) {
-    if (!RegExp(r'^[0-9]+(\.[0-9]{1,2})?$').hasMatch(text)) {
-      return 'Enter a valid amount with up to two decimal places.';
-    }
-
-    final amount = double.tryParse(text);
-
-    if (amount == null || !amount.isFinite || amount < 0) {
-      return 'Enter a valid non-negative amount.';
-    }
-
-    if (savings && (amount <= 0 || amount > 10000000)) {
-      return 'Savings goal must be greater than 0 and at most 10,000,000.';
-    }
-
-    return null;
-  }
-
   List<Widget> _stepFields() {
     switch (_step) {
       case 0:
@@ -424,58 +394,6 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
 
       case 2:
         return [
-          const Text(
-            'Select your primary life quest.',
-            style: TextStyle(color: AppTheme.muted),
-          ),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              for (final category in [
-                'Academic',
-                'Personal',
-                'Financial',
-                'Balanced',
-              ])
-                ChoiceChip(
-                  label: Text(category),
-                  selected: _category == category,
-                  onSelected: _busy
-                      ? null
-                      : (_) {
-                          setState(() => _category = category);
-                        },
-                ),
-            ],
-          ),
-          const SizedBox(height: 24),
-          _field(
-            'monthly_income',
-            'Monthly Income (Optional)',
-            required: false,
-            keyboard: const TextInputType.numberWithOptions(decimal: true),
-            validate: (text) => _moneyValidator(text),
-          ),
-          _field(
-            'savings_goal',
-            'Savings Goal',
-            keyboard: const TextInputType.numberWithOptions(decimal: true),
-            validate: (text) => _moneyValidator(text, savings: true),
-          ),
-          _dateField('target_savings_date', 'Target Savings Date'),
-          _field(
-            'main_motivation',
-            'Main Motivation (Optional)',
-            required: false,
-            maxLength: 200,
-            lines: 3,
-          ),
-        ];
-
-      case 3:
-        return [
           _field(
             'email',
             'Email Address',
@@ -536,7 +454,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
             ),
         ];
 
-      case 4:
+      case 3:
         return [
           const Text(
             'Choose three different authentication questions. '
@@ -592,7 +510,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
           ],
         ];
 
-      case 5:
+      case 4:
         return [
           const Text(
             'Review Your Character',
@@ -606,8 +524,6 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
           Text('${value('first_name')} ${value('last_name')}'),
           Text('Username: ${value('username')}'),
           Text('Email: ${value('email')}'),
-          Text('Life Path: $_category'),
-          Text('Savings Goal: ${value('savings_goal')}'),
           const Divider(height: 32),
           const Text(
             'Privacy Notice',
@@ -667,7 +583,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
           ),
         ];
 
-      case 6:
+      case 5:
         if (_verified) {
           return [
             const Icon(
@@ -734,20 +650,12 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
         'username',
         'password',
         'confirm_password',
-        'savings_goal',
-        'target_savings_date',
       ])
         key: value(key),
 
-      for (final key in [
-        'middle_name',
-        'name_extension',
-        'monthly_income',
-        'main_motivation',
-      ])
+      for (final key in ['middle_name', 'name_extension'])
         key: value(key).isEmpty ? null : value(key),
 
-      'primary_goal_category': _category,
       'privacy_consent': _privacyConsent,
       'captcha_token': _captchaToken,
       'security_answers': [
@@ -770,17 +678,13 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     'province': 1,
     'country': 1,
     'zip_code': 1,
-    'monthly_income': 2,
-    'savings_goal': 2,
-    'target_savings_date': 2,
-    'main_motivation': 2,
-    'email': 3,
-    'username': 3,
-    'password': 3,
-    'confirm_password': 3,
-    'answer_0': 4,
-    'answer_1': 4,
-    'answer_2': 4,
+    'email': 2,
+    'username': 2,
+    'password': 2,
+    'confirm_password': 2,
+    'answer_0': 3,
+    'answer_1': 3,
+    'answer_2': 3,
   };
 
   void _apiError(ApiException error) {
@@ -855,7 +759,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
       setState(() {
         _registered = true;
         _form = GlobalKey<FormState>();
-        _step = 6;
+        _step = 5;
         _captchaToken = '';
         _fields['password']!.clear();
         _fields['confirm_password']!.clear();
@@ -945,7 +849,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
 
     if (!_form.currentState!.validate()) return;
 
-    if (_step == 4 &&
+    if (_step == 3 &&
         (_selectedQuestions.contains(null) ||
             _selectedQuestions.toSet().length != 3)) {
       _notify(
@@ -955,12 +859,12 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
       return;
     }
 
-    if (_step == 5) {
+    if (_step == 4) {
       await _register();
       return;
     }
 
-    if (_step == 6) {
+    if (_step == 5) {
       await _verifyEmail();
       return;
     }
@@ -992,7 +896,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                       Icon(_icons[_step], color: AppTheme.gold, size: 54),
                       const SizedBox(height: 12),
                       Text(
-                        'STAGE ${_step + 1} OF 7',
+                        'STAGE ${_step + 1} OF ${_titles.length}',
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                           color: AppTheme.gold,
@@ -1010,7 +914,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                       ),
                       const SizedBox(height: 18),
                       LinearProgressIndicator(
-                        value: (_step + 1) / 7,
+                        value: (_step + 1) / _titles.length,
                         color: AppTheme.primary,
                         backgroundColor: AppTheme.border,
                         minHeight: 6,
@@ -1060,9 +964,9 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                                     ? 'Please wait...'
                                     : _verified
                                     ? 'Return to Welcome'
-                                    : _step == 5
+                                    : _step == 4
                                     ? 'Create Character'
-                                    : _step == 6
+                                    : _step == 5
                                     ? 'Activate Account'
                                     : 'Next Stage',
                               ),
